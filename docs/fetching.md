@@ -9,8 +9,8 @@ Fetches the raw HTML of a site URL, in a way that lets the shared `retry()` help
 
 ### Flow
 1. Sets a browser-like `User-Agent` header (Cloudflare still fingerprints past this on harder sites, but it's a baseline).
-2. `requests.get(url, timeout=(5, 30), headers=...)`: 5 s connect timeout, 30 s read timeout.
-3. `response.ok` → print `pass`, return the HTML.
+2. `requests.get(url, timeout=(5, 30), headers=..., allow_redirects=False, stream=True)`: 5 s connect timeout, 30 s read timeout per read. Redirects are followed by hand: at most `MAX_REDIRECTS = 3` hops, and **only to the same host** (`parsing.same_site_url`, `www.` ignored). A redirect to another host or scheme prints `redirected to another site, not followed` and returns `""`, so a site that moves domains shows up as `failed` and its rules get updated.
+3. `response.ok` → the body is read in 64 KB chunks and printed `pass`. A page over `MAX_PAGE_BYTES` (5 MB, by `Content-Length` or while reading) is not read and returns `""`. The whole fetch, redirects and reads together, may take `FETCH_DEADLINE_SECONDS = 45`; a slow trickle of bytes never trips the per-read timeout, so passing the deadline raises `requests.exceptions.Timeout` (retryable).
 4. Status in `RETRYABLE_STATUS_CODES = (429, 500, 502, 503, 504)` → raise `requests.exceptions.HTTPError("temporary error, status code …")`.
 5. Any other non-ok status (400, 401, 403, 404, 410, …) → print the status code and return `""`. Retrying a permanent error wastes time (and hammers a site that is blocking us).
 

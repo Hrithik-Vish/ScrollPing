@@ -1,6 +1,6 @@
 # V1 burn-in runbook (Phase 9)
 
-How to take the finished V1 code live safely, what to look at in the first runs, and what to measure over the month. Everything in the repository is built and tested (1,042 tests, the SQL functions, the migration). What is left can only be verified against the real services, in this order:
+How to take the finished V1 code live safely, what to look at in the first runs, and what to measure over the month. Everything in the repository is built and tested (1,623 tests, the SQL functions, the migrations). What is left can only be verified against the real services, in this order:
 
 1. a read-only **preview** of what the first run would do (nothing is written or sent)
 2. one **local run** with your real `.env`, then a second one that must find nothing
@@ -59,7 +59,7 @@ select u.username, q.chapter, q.access_state, q.unlock_at, q.due_at, q.status, q
 
 ### 1.1 Tests and environment
 ```
-python -m pytest -q                     # 1042 passed, 9 skipped (the 9 are the manual smoke tests)
+python -m pytest -q                     # 1623 passed, 9 skipped (the 9 are the manual smoke tests)
 ```
 Your `.env` needs `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_PUBLISHABLE_KEY` (any non-empty value), `TELEGRAM_BOT_TOKEN` and `ADMIN_TELEGRAM_USER_IDS`. The GitHub repository secrets need the same (`ADMIN_TELEGRAM_USER_IDS` was added). Optional but worth doing once: the two manual smoke tests (`docs/pytest.md`).
 
@@ -183,6 +183,13 @@ Accurate wording for the README and a resume, once you have the numbers: "Design
 | `sites: … failed=1` and a health row with `fetch failed` | the site is down, blocked, or returned nothing | wait; after 3 runs in a row the admin gets an alert. If it persists, capture the page from a runner and compare with `tests/fixtures` |
 | a site `degraded` with `no titles found` | the title selector stopped matching | alerts still work (titles are guessed from slugs). Update `title_selector` in `site_parse_rules.json` |
 | `degraded` with `lock detection missing` | hive/vortex renamed the lock class, or asura's page island changed | alerts still work, badges are missing. Update `lock_badge` / `lock_detection` |
+| the monitor says the scraper missed its heartbeat | no run finished cleanly for the grace period: the trigger stopped (cron-job.org job off or token expired), a run crashed, or sending failed | look at the last runs in GitHub Actions; `/admin status` shows `Last scrape: ... ago` |
+| `site: SomeError at src/file.py:123 in function` in the run log | an unexpected failure in one site's processing (the other sites still ran). Only the class and the place are logged on purpose | to see more, run once locally with `SCROLLPING_DEBUG=1` (masked traceback) |
+| `degraded` with `chapter link(s) pointing off-site` | page data pointed a chapter at another host; those entries are dropped | harmless; look at the page if it keeps happening |
+| digest line `Sending is PAUSED` | an admin ran `/admin pause` | alerts keep queueing and are not sent. `/admin resume` starts sending again; alerts waiting more than a day past due are dropped |
+| run log `could not read the pause switch` | the database read of the switch failed | nothing is sent that run (the database is most likely down); it tries again next run |
+| `degraded` with `chapter number(s) out of range` | a listing page carried a chapter number the database cannot hold (above 99,999, negative, not a number) | harmless: those items are dropped, everything else is processed. Look at the page if it keeps happening |
+| `degraded` with `could not read the tracked novels` | the database read for that site failed after its retries | nothing is compared for that site this run and it is retried next run; if it repeats, check the Supabase status |
 | `… novel(s) held back this run` | recipients or queue rows could not be written | harmless for one run; if every run, check the Supabase status |
 | `novels: 0 of N updated` but alerts arrived | the batch update failed | nothing is lost (the queue has the alerts); the next run detects them again and the unique key prevents duplicates |
 | `queue maintenance: recovered=N` | a previous run died or stalled while sending | expected after a cancelled or crashed run; the rows are retried |

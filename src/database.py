@@ -10,11 +10,15 @@
 
 
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import NamedTuple
 from dotenv import load_dotenv
 from supabase import create_client, Client
+
+from src.parsing import valid_chapter
+from src.safelog import safe_error
 
 load_dotenv()
 url = os.getenv("SUPABASE_URL")
@@ -46,39 +50,30 @@ def fetch_websites():
 
         except Exception as e:
             if attempt < max_attempts:
-                print(f"attempt: {attempt} failed due to exception: {e}, trying again")
+                print(f"attempt: {attempt} failed due to {safe_error(e)}, trying again")
                 time.sleep(5)
             else:
-                print(f"attempt: {attempt} failed,\nall attempts failed, try again later, exception: {e}")
+                print(f"attempt: {attempt} failed,\nall attempts failed, try again later, {safe_error(e)}")
                 return []
 
 
 
 def fetch_novels(site_id):
-    max_attempts = 2
-
-    for attempt in range(1, max_attempts +1):
-        print(f"fetching novels, attempt: {attempt}")
-
-        try:
-            read_novels = (
-                supabase.table("novels").select("*").eq("web_id", site_id).execute()
-            )
-            if read_novels.data:
-                novels_list = read_novels.data
-                return novels_list
-            else:
-                print("data fetched was empty")
-                return []
-
-        except Exception as e:
-            if attempt < max_attempts:
-                print(f"attempt: {attempt} failed due to exception: {e}, trying again")
-                time.sleep(5)
-            else:
-                print(f"attempt: {attempt} failed,\nall attempts failed, try again later, exception: {e}")
-                return []
-
+    """Every tracked novel of one site, read page by page in id order (SA-002: PostgREST returns at most 1,000
+    rows per request, and a plain select would silently stop there).
+    Returns the list ([] when nothing is tracked) or None when the read failed. The two are different:
+    main.py marks the site degraded on None instead of treating it as "nothing to compare"."""
+    try:
+        novels = _read_all_pages(
+            "fetching novels",
+            lambda: supabase.table("novels").select("*").eq("web_id", site_id),
+            attempts=2,
+        )
+    except Exception:
+        return None
+    if not novels:
+        print("data fetched was empty")
+    return novels
 
 
 # =====================================================================
@@ -97,6 +92,11 @@ RETRY_SLEEP_SECONDS = 5
 CHUNK_SIZE = 100                 # ids per .in_() filter
 RPC_ID_CHUNK = 200               # ids per rpc call
 INSERT_BATCH_SIZE = 500          # queue rows per upsert
+PAGE_SIZE = 500                  # rows per page for paged reads. The API returns at most 1,000 rows per request
+                                 # (Supabase "Max rows"); keep this below that, and never set Max rows below it.
+MAX_PAGES = 400                  # runaway guard: one paged read stops (and fails) after 200,000 rows
+ISOLATION_CALL_BUDGET = 40       # extra queue-insert calls per insert_queue_records call, spent on finding bad rows
+ISOLATION_GIVE_UP_AFTER = 12     # consecutive failed calls while isolating before it stops (looks like an outage)
 MAX_ERROR_TEXT = 500
 ALERT_FAILURE_THRESHOLD = 3      # consecutive failed runs before the admin is alerted
 SITE_STATUSES = ("ok", "degraded", "failed")
@@ -116,11 +116,36 @@ def _retry(label, call, attempts=3):
             return call()
         except Exception as e:
             if attempt < attempts:
-                print(f"{label}: attempt {attempt} failed ({type(e).__name__}: {str(e)[:150]}), trying again")
+                print(f"{label}: attempt {attempt} failed ({safe_error(e)}), trying again")
                 time.sleep(RETRY_SLEEP_SECONDS)
             else:
-                print(f"{label}: all {attempts} attempts failed ({type(e).__name__}: {str(e)[:150]})")
+                print(f"{label}: all {attempts} attempts failed ({safe_error(e)})")
                 raise
+
+
+def _read_all_pages(label, build_query, attempts, key="id"):
+    """Every row of a query, read PAGE_SIZE rows at a time in id order (keyset paging: `id > last id`, so rows
+    added or removed while the run is going cannot make a page skip or repeat a row).
+    build_query() must return a fresh select query each time. All or nothing: if any page still fails after
+    its retries, or the MAX_PAGES guard trips, this raises and the caller gets no rows, because a half-read list
+    is exactly the silent truncation this exists to prevent (SA-002).
+    A page shorter than PAGE_SIZE means "last page", which relies on the API's Max rows being at least PAGE_SIZE.
+    `key` is the unique, sortable column the pages are cut on (the table's id, or telegram_user_id for the ban list)."""
+    rows, last_id = [], None
+    for _ in range(MAX_PAGES):
+        def read_page(after=last_id):
+            query = build_query().order(key).limit(PAGE_SIZE)
+            if after is not None:
+                query = query.gt(key, after)
+            return query.execute()
+        page = _rows(_retry(label, read_page, attempts=attempts))
+        rows.extend(page)
+        if len(page) < PAGE_SIZE:
+            return rows
+        last_id = page[-1].get(key)
+        if last_id is None:
+            raise RuntimeError(f"{label}: a full page came back without ids, cannot continue")
+    raise RuntimeError(f"{label}: more than {MAX_PAGES * PAGE_SIZE} rows, stopped")
 
 
 def _rows(response):
@@ -231,22 +256,21 @@ def fetch_subscribers_with_preferences(novel_id_list, web_id_by_novel=None):
 
     for chunk in _chunks(novel_ids, CHUNK_SIZE):
         try:
-            response = _retry(
+            subscription_rows = _read_all_pages(
                 "fetching subscribers",
                 lambda chunk=chunk: (
                     supabase.table("user_subscriptions")
-                    .select("novel_id, user_id, alert_timing, users!inner(telegram_user_id)")
+                    .select("id, novel_id, user_id, alert_timing, users!inner(telegram_user_id)")
                     .in_("novel_id", chunk)
                     .eq("reading_status", "reading")
                     .eq("users.status", "active")
-                    .execute()
                 ),
                 attempts=5,
             )
         except Exception:
             failed.update(chunk)
             continue
-        for row in _rows(response):
+        for row in subscription_rows:
             user = row.get("users") or {}
             if user.get("telegram_user_id") is None:
                 continue
@@ -265,12 +289,12 @@ def fetch_subscribers_with_preferences(novel_id_list, web_id_by_novel=None):
     for user_chunk in _chunks(user_ids, CHUNK_SIZE):
         try:
             for web_chunk in (_chunks(web_ids, CHUNK_SIZE) if web_ids else [None]):
-                def read_tiers(user_chunk=user_chunk, web_chunk=web_chunk):
-                    query = supabase.table("user_site_tiers").select("user_id, web_id, tier").in_("user_id", user_chunk)
+                def tier_query(user_chunk=user_chunk, web_chunk=web_chunk):
+                    query = supabase.table("user_site_tiers").select("id, user_id, web_id, tier").in_("user_id", user_chunk)
                     if web_chunk:
                         query = query.in_("web_id", web_chunk)
-                    return query.execute()
-                for row in _rows(_retry("fetching site tiers", read_tiers, attempts=3)):
+                    return query
+                for row in _read_all_pages("fetching site tiers", tier_query, attempts=3):
                     tiers[(row["user_id"], row["web_id"])] = row["tier"]
         except Exception:
             # Without the tier, an early-access alert could be scheduled wrongly and never corrected.
@@ -300,28 +324,65 @@ def _normalise_record(record):
     }
 
 
+def _upsert_queue(batch, attempts):
+    response = _retry(
+        "inserting queue rows",
+        lambda: (
+            supabase.table("pending_notifications")
+            .upsert(batch, on_conflict="user_id,novel_id,chapter", ignore_duplicates=True)
+            .execute()
+        ),
+        attempts=attempts,
+    )
+    return len(_rows(response))
+
+
+def _insert_isolating(batch, state, attempts):
+    """Write a batch; when it fails, split it in half and write each half, so one bad row costs a handful of calls
+    and only that row's novel is held back, instead of the whole batch (SA-005). Returns (inserted, failed_rows).
+    `state` caps the extra calls (ISOLATION_CALL_BUDGET) and stops early when failures just keep coming
+    (ISOLATION_GIVE_UP_AFTER), so a real outage does not turn into a request storm: whatever was not written is
+    reported as failed and simply retried on the next run."""
+    if state["fails_in_a_row"] >= ISOLATION_GIVE_UP_AFTER:
+        return 0, batch
+    try:
+        inserted = _upsert_queue(batch, attempts)
+        state["fails_in_a_row"] = 0
+        return inserted, []
+    except Exception:
+        state["fails_in_a_row"] += 1
+        if len(batch) == 1 or state["budget"] < 2:
+            return 0, batch
+        state["budget"] -= 2
+        middle = len(batch) // 2
+        inserted_a, failed_a = _insert_isolating(batch[:middle], state, 1)
+        inserted_b, failed_b = _insert_isolating(batch[middle:], state, 1)
+        return inserted_a + inserted_b, failed_a + failed_b
+
+
 def insert_queue_records(records):
     """Queue notifications. Re-inserting a chapter is a no-op (unique key + ignore_duplicates).
-    Returns {"attempted", "inserted", "failed", "failed_novel_ids"}: the last two describe batches
-    that could not be written, so the caller can leave those novels un-advanced (D1)."""
-    prepared = [_normalise_record(r) for r in (records or [])]
-    result = {"attempted": len(prepared), "inserted": 0, "failed": 0, "failed_novel_ids": set()}
+    Returns {"attempted", "inserted", "failed", "failed_novel_ids"}: the last two describe rows
+    that could not be written, so the caller can leave those novels un-advanced (D1).
+    A record with a chapter number the database cannot hold (not finite, negative, above MAX_CHAPTER) is never
+    sent: it counts as failed, so its novel is held back, and it cannot spoil the rest of the batch (SA-005).
+    A record missing a required field still raises ValueError: that is a bug in the caller, not bad data."""
+    prepared, invalid = [], []
+    for record in (records or []):
+        row = _normalise_record(record)
+        (prepared if valid_chapter(row["chapter"]) is not None else invalid).append(row)
+    result = {"attempted": len(prepared) + len(invalid), "inserted": 0, "failed": len(invalid),
+              "failed_novel_ids": {r["novel_id"] for r in invalid}}
+    if invalid:
+        print(f"queue insert: {len(invalid)} record(s) with a chapter number out of range were not sent")
 
+    state = {"budget": ISOLATION_CALL_BUDGET, "fails_in_a_row": 0}
     for batch in _chunks(prepared, INSERT_BATCH_SIZE):
-        try:
-            response = _retry(
-                "inserting queue rows",
-                lambda batch=batch: (
-                    supabase.table("pending_notifications")
-                    .upsert(batch, on_conflict="user_id,novel_id,chapter", ignore_duplicates=True)
-                    .execute()
-                ),
-                attempts=3,
-            )
-            result["inserted"] += len(_rows(response))
-        except Exception:
-            result["failed"] += len(batch)
-            result["failed_novel_ids"].update(r["novel_id"] for r in batch)
+        state["fails_in_a_row"] = 0
+        inserted, failed_rows = _insert_isolating(batch, state, attempts=3)
+        result["inserted"] += inserted
+        result["failed"] += len(failed_rows)
+        result["failed_novel_ids"].update(r["novel_id"] for r in failed_rows)
     return result
 
 
@@ -539,10 +600,10 @@ def insert_scraper_logs():
 
         except Exception as e:
             if attempt < max_attempts:
-                print(f"insert operation failed, trying again. error: {e}")
+                print(f"insert operation failed, trying again. {safe_error(e)}")
                 time.sleep(5)
             else:
-                print(f"all attempts failed, scraper cannot run further, please try again later. error: {e}")
+                print(f"all attempts failed, scraper cannot run further, please try again later. {safe_error(e)}")
                 return False, None
 
     return status, row_id
@@ -567,10 +628,10 @@ def update_scraper_logs(row_id):
 
         except Exception as e:
             if attempt < max_attempts:
-                print(f"updation operation failed, trying again. error: {e}")
+                print(f"updation operation failed, trying again. {safe_error(e)}")
                 time.sleep(5)
             else:
-                print(f"all attempts failed, scraper cannot run further, please try againg later. error: {e}")
+                print(f"all attempts failed, scraper cannot run further, please try againg later. {safe_error(e)}")
     
     return status
 
@@ -595,6 +656,26 @@ def _is_unique_violation(error):
     return getattr(error, "code", None) == "23505" or "23505" in text or "duplicate key" in text
 
 
+# What the follow action can answer, and the limits shown when the real ones cannot be read.
+# The real limits live in the database (app_state defaults and per-user overrides in user_caps).
+FOLLOW_RESULTS = ("added", "already_subscribed", "limit_reached", "unseen_limit_reached")
+DEFAULT_SUBSCRIPTION_CAP = 50
+DEFAULT_UNSEEN_CAP = 10
+
+# The database trigger refuses an over-limit insert with these messages. The follow function checks
+# first, so they only surface when two insert paths race; they mean the same as the function's codes.
+_TRIGGER_REFUSALS = {
+    "subscription_limit_reached": "limit_reached",
+    "unseen_limit_reached": "unseen_limit_reached",
+}
+
+
+def _error_message(error):
+    """The database's own message for an API error (exact text), else the exception text."""
+    message = getattr(error, "message", None)
+    return message if isinstance(message, str) else str(error)
+
+
 def get_user(telegram_user_id):
     """Return the users row for this Telegram id, or None if they never registered."""
     res = (
@@ -606,14 +687,70 @@ def get_user(telegram_user_id):
     return res.data[0] if res.data else None
 
 
+# Where an account's data lives. delete_user_account checks each of these is empty afterwards. When a new table gets a
+# foreign key to users, add it here (docs/migrations/schema_checks.sql fails if such a key does not cascade).
+USER_DATA_TABLES = (
+    ("users", "id"),
+    ("user_subscriptions", "user_id"),
+    ("user_site_tiers", "user_id"),
+    ("pending_notifications", "user_id"),
+)
+AUTH_LIST_PAGE_SIZE = 200        # auth users are listed a page at a time to find one by email
+AUTH_LIST_MAX_PAGES = 25         # at most 5,000 auth users are searched
+
+
+def _is_email_exists(error):
+    """True when creating an auth user failed because that email is already registered."""
+    if getattr(error, "code", None) == "email_exists":
+        return True
+    text = _error_message(error).lower()
+    return "already been registered" in text or "already registered" in text
+
+
+def _auth_users(max_pages=None):
+    """Every auth user, one page at a time, stopping after max_pages (AUTH_LIST_MAX_PAGES by default)."""
+    for page in range(1, (max_pages or AUTH_LIST_MAX_PAGES) + 1):
+        users = supabase.auth.admin.list_users(page=page, per_page=AUTH_LIST_PAGE_SIZE)
+        for user in users:
+            yield user
+        if len(users) < AUTH_LIST_PAGE_SIZE:
+            return
+
+
+def _find_auth_user_id_by_email(email):
+    """The id of the auth user with this email, or None."""
+    wanted = email.lower()
+    for user in _auth_users():
+        if (getattr(user, "email", None) or "").lower() == wanted:
+            return user.id
+    return None
+
+
 def create_user(telegram_user_id, username):
     """Register a Telegram user: auth user first (users.id references auth.users), then the
     users row. Supabase refuses to create an auth user without an email or phone, and the bot
     has neither, so a placeholder email is used. No password is set, so nobody can log in as
-    it, and the .invalid domain can never receive mail."""
+    it, and the .invalid domain can never receive mail.
+
+    Two failure edges are handled (SA-015). If the users row cannot be written, the new auth user is deleted again
+    (three tries). If even that fails, the auth user is left behind, and the next /start would hit "email already
+    registered": so that case now finds the leftover auth user and reuses it for the users row instead of failing."""
     email = f"tg{telegram_user_id}@{PLACEHOLDER_EMAIL_DOMAIN}"
-    auth_res = supabase.auth.admin.create_user({"email": email, "email_confirm": True})
-    auth_id = auth_res.user.id
+    created_here = True
+    try:
+        auth_res = supabase.auth.admin.create_user({"email": email, "email_confirm": True})
+        auth_id = auth_res.user.id
+    except Exception as e:
+        if not _is_email_exists(e):
+            raise
+        auth_id = _find_auth_user_id_by_email(email)
+        if auth_id is None:
+            raise
+        existing = get_user(telegram_user_id)
+        if existing:
+            return existing                        # a real account: nothing to repair
+        created_here = False
+        print("create_user: reusing a leftover auth user from an earlier failed sign-up")
 
     try:
         inserted = (
@@ -622,11 +759,13 @@ def create_user(telegram_user_id, username):
             .execute()
         )
     except Exception as e:
-        # do not leave an orphan auth user behind
-        try:
-            supabase.auth.admin.delete_user(auth_id)
-        except Exception as cleanup_error:
-            print(f"could not delete orphan auth user {auth_id}: {cleanup_error}")
+        if created_here:
+            # do not leave an orphan auth user behind
+            try:
+                _retry("deleting an orphan auth user",
+                       lambda: supabase.auth.admin.delete_user(auth_id), attempts=3)
+            except Exception:
+                print("create_user: could not delete the orphan auth user, it will be reused on the next /start")
 
         if _is_unique_violation(e):
             existing = get_user(telegram_user_id)
@@ -647,11 +786,48 @@ def set_user_status(user_id, status):
     return bool(res.data)
 
 
+def _rows_left_for_user(user_id):
+    """{table: rows still there} for each table in USER_DATA_TABLES. A table that cannot be read is left out."""
+    left = {}
+    for table, column in USER_DATA_TABLES:
+        try:
+            res = supabase.table(table).select(column, count="exact").eq(column, user_id).limit(1).execute()
+        except Exception:
+            continue
+        count = getattr(res, "count", None)
+        left[table] = count if count is not None else len(_rows(res))
+    return left
+
+
 def delete_user_account(user_id):
-    """Delete the account and everything tied to it. Deleting the auth user is enough:
-    auth.users -> users -> user_subscriptions all cascade."""
+    """Delete the account and everything tied to it. Deleting the auth user is enough: auth.users -> users ->
+    user_subscriptions, user_site_tiers and pending_notifications all cascade. Never delete from public.users
+    directly: that leaves the auth user behind.
+    The result is checked (SA-015): if any row is still there afterwards this raises, so the caller does not tell
+    the person their data is gone. A table that cannot be read for the check does not fail an account that was
+    deleted; only rows that are actually found do."""
     supabase.auth.admin.delete_user(user_id)
+    leftovers = {table: n for table, n in _rows_left_for_user(user_id).items() if n}
+    if leftovers:
+        print(f"delete_user_account: rows remain after deletion in {len(leftovers)} table(s): {', '.join(sorted(leftovers))}")
+        raise RuntimeError("the account was not fully deleted")
     return True
+
+
+def count_orphan_auth_users():
+    """How many of the bot's placeholder auth users have no users row (leftovers of a failed sign-up). They are
+    harmless and are reused by the next /start of that person; this is only for /admin status. None on failure."""
+    try:
+        have_row = {str(row["id"]) for row in _read_all_pages(
+            "fetching user ids", lambda: supabase.table("users").select("id"), attempts=2)}
+        suffix = "@" + PLACEHOLDER_EMAIL_DOMAIN
+        return sum(
+            1 for user in _auth_users()
+            if (getattr(user, "email", None) or "").lower().endswith(suffix) and str(user.id) not in have_row
+        )
+    except Exception as e:
+        print(f"could not count leftover auth users: {safe_error(e)}")
+        return None
 
 
 def get_or_create_website(web_domain_name):
@@ -673,71 +849,41 @@ def get_or_create_website(web_domain_name):
         raise
 
 
-def _find_novel(web_id, slug):
-    res = (
-        supabase.table("novels")
-        .select("id")
-        .eq("web_id", web_id)
-        .eq("novel_name", slug)
-        .execute()
-    )
-    return res.data[0]["id"] if res.data else None
-
-
-def _create_novel(web_id, slug):
-    # latest_chap is deliberately left out of the payload: sending None would write a real
-    # null and skip the column default (-1 = "no chapter scraped yet"). updated_at is set so
-    # the 97-day cleanup cron can eventually remove a slug that never turns out to be real.
-    timestamptz = datetime.now(timezone.utc).isoformat()
-    try:
-        inserted = (
-            supabase.table("novels")
-            .insert({"web_id": web_id, "novel_name": slug, "updated_at": timestamptz})
-            .execute()
-        )
-        return inserted.data[0]["id"]
-    except Exception as e:
-        if _is_unique_violation(e):
-            existing = _find_novel(web_id, slug)
-            if existing:
-                return existing
-        raise
-
-
-def subscribe_user_to_novel(user_id, web_domain_name, slug, max_subscriptions):
-    """Subscribe a user to a novel, creating the website/novel rows if needed.
-    Returns "added", "already_subscribed" or "limit_reached"."""
-    current = supabase.table("user_subscriptions").select("id").eq("user_id", user_id).execute()
-    subscription_count = len(current.data or [])
-
+def subscribe_user_to_novel(user_id, web_domain_name, slug):
+    """Follow a novel. The whole action (limits, creating the novel row, linking the user) runs
+    inside the database function subscribe_to_novel, in one transaction.
+    Returns "added", "already_subscribed", "limit_reached" or "unseen_limit_reached"."""
     web_id = get_or_create_website(web_domain_name)
-    novel_id = _find_novel(web_id, slug)
-
-    if novel_id is not None:
-        already = (
-            supabase.table("user_subscriptions")
-            .select("id")
-            .eq("user_id", user_id)
-            .eq("novel_id", novel_id)
-            .execute()
-        )
-        if already.data:
-            return "already_subscribed"
-
-    if subscription_count >= max_subscriptions:
-        return "limit_reached"
-
-    if novel_id is None:
-        novel_id = _create_novel(web_id, slug)
-
     try:
-        supabase.table("user_subscriptions").insert({"user_id": user_id, "novel_id": novel_id}).execute()
+        res = supabase.rpc(
+            "subscribe_to_novel",
+            {"p_user_id": user_id, "p_web_id": web_id, "p_slug": slug},
+        ).execute()
     except Exception as e:
-        if _is_unique_violation(e):
-            return "already_subscribed"
+        refusal = _TRIGGER_REFUSALS.get(_error_message(e).strip())
+        if refusal:
+            return refusal
         raise
 
-    return "added"
+    result = res.data
+    if result not in FOLLOW_RESULTS:
+        raise RuntimeError(f"unexpected answer from subscribe_to_novel: {result!r}")
+    return result
+
+
+def get_subscription_limits(user_id):
+    """(total_cap, unseen_cap) that apply to this user. Never raises: if the limits cannot be read,
+    the built-in defaults are returned so a refusal message can still be written."""
+    try:
+        res = supabase.rpc("get_subscription_limits", {"p_user_id": user_id}).execute()
+        row = _rows(res)[0]
+        total, unseen = int(row["total_cap"]), int(row["unseen_cap"])
+        if total < 0 or unseen < 0:
+            raise ValueError(f"negative limit: {total}, {unseen}")
+        return total, unseen
+    except Exception as e:
+        print(f"could not read the subscription limits, using the defaults: {safe_error(e)}")
+        return DEFAULT_SUBSCRIPTION_CAP, DEFAULT_UNSEEN_CAP
 
 
 def list_subscriptions(user_id):
@@ -871,3 +1017,271 @@ def set_alert_timing(user_id, subscription_id, timing):
         .execute()
     )
     return bool(res.data)
+
+
+# =====================================================================
+# SA-003: who may register, bans, the sending pause, and the admin actions.
+# The rules live in the database (migration 005: registration_check, a trigger on users, the ban list and
+# the settings in app_state); this is the thin layer the bot, the admin commands and the scraper call.
+# =====================================================================
+
+# registration_check answers (besides "allowed"), and the trigger messages that mean the same when a race
+# gets past the check (the trigger is the hard guarantee).
+REGISTRATION_REFUSALS = ("banned", "cooldown", "closed", "invite_required", "full")
+_REGISTRATION_TRIGGER_REFUSALS = {
+    "registration_banned": "banned",
+    "registration_cooldown": "cooldown",
+    "registration_closed": "closed",
+    "registration_full": "full",
+}
+
+
+class Registration(NamedTuple):
+    status: str          # "created", "exists", "error", or one of REGISTRATION_REFUSALS
+    user: dict | None
+
+
+def registration_check(telegram_user_id, code=None):
+    """Ask the database whether this new Telegram id may register: "allowed" or one of REGISTRATION_REFUSALS.
+    None when the answer could not be read (the caller must not register anyone then)."""
+    try:
+        res = supabase.rpc("registration_check", {"p_telegram_user_id": telegram_user_id, "p_code": code}).execute()
+    except Exception as e:
+        print(f"registration check failed: {type(e).__name__}")
+        return None
+    answer = res.data
+    if answer == "allowed" or answer in REGISTRATION_REFUSALS:
+        return answer
+    print(f"registration check gave an unexpected answer: {answer!r}")
+    return None
+
+
+def register_user(telegram_user_id, username, code=None):
+    """/start for a Telegram id. An existing user is just returned. A new one is asked about first (ban, cooldown,
+    closed, invite code, full), and only then is an auth user created, so a refused person costs nothing.
+    The database trigger repeats the hard rules at insert time, so two people racing for the last slot cannot
+    both get it. Returns a Registration."""
+    existing = get_user(telegram_user_id)
+    if existing:
+        return Registration("exists", existing)
+
+    answer = registration_check(telegram_user_id, code)
+    if answer is None:
+        return Registration("error", None)
+    if answer != "allowed":
+        return Registration(answer, None)
+
+    try:
+        user = create_user(telegram_user_id, username)
+    except Exception as e:
+        refusal = _REGISTRATION_TRIGGER_REFUSALS.get(_error_message(e).strip())
+        if refusal:
+            return Registration(refusal, None)
+        raise
+    return Registration("created", user)
+
+
+SENDING_PAUSED_KEY = "sending_paused"
+
+
+def sending_paused_state():
+    """True: the admin paused sending. False: sending is on. None: the flag could not be read.
+    Anything stored except "false" (a typo, a stray value) counts as paused, and a missing row as not paused.
+    The dispatch step sends only on False: if the flag cannot be read, the database is most likely down anyway."""
+    try:
+        value = get_app_state(SENDING_PAUSED_KEY)
+    except Exception:
+        return None
+    if value is None:
+        return False
+    return str(value).strip().lower() != "false"
+
+
+def get_user_counts():
+    """{"total_users", "active_users", "paused_users", "banned_ids", "max_users", "registration_mode",
+    "sending_paused"} or None when it could not be read. Counts and settings only."""
+    try:
+        res = supabase.rpc("user_counts").execute()
+        rows = _rows(res)
+        return dict(rows[0]) if rows else None
+    except Exception as e:
+        print(f"could not read the user counts: {type(e).__name__}")
+        return None
+
+
+def fetch_banned_ids():
+    """The set of banned Telegram ids, or None when the read failed (the bot keeps its previous list then)."""
+    try:
+        rows = _read_all_pages(
+            "fetching banned ids",
+            lambda: supabase.table("banned_telegram_ids").select("telegram_user_id"),
+            attempts=2,
+            key="telegram_user_id",
+        )
+    except Exception:
+        return None
+    return {int(row["telegram_user_id"]) for row in rows}
+
+
+def list_banned(limit=20):
+    """The most recently banned [{"telegram_user_id", "reason", "banned_at"}], newest first; None on failure."""
+    try:
+        res = (
+            supabase.table("banned_telegram_ids")
+            .select("telegram_user_id, reason, banned_at")
+            .order("banned_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        return _rows(res)
+    except Exception as e:
+        print(f"could not list the banned ids: {type(e).__name__}")
+        return None
+
+
+def ban_user(telegram_user_id, reason=None):
+    """Put the id on the ban list (so it can never register) and delete its account if it has one.
+    Returns {"ok": the ban list was updated, "removed": an account was deleted}. ok with removed False for an id
+    that has an account means the account could not be deleted: /admin remove finishes the job."""
+    result = {"ok": False, "removed": False}
+    try:
+        res = supabase.rpc("ban_telegram_user", {"p_telegram_user_id": telegram_user_id, "p_reason": reason}).execute()
+        result["ok"] = True
+        user_id = res.data
+        if user_id:
+            delete_user_account(user_id)
+            result["removed"] = True
+    except Exception as e:
+        print(f"ban failed: {type(e).__name__}")
+    return result
+
+
+def unban_user(telegram_user_id):
+    """True if the id was banned and is not any more, False if it was not banned, None on failure."""
+    try:
+        return bool(supabase.rpc("unban_telegram_user", {"p_telegram_user_id": telegram_user_id}).execute().data)
+    except Exception as e:
+        print(f"unban failed: {type(e).__name__}")
+        return None
+
+
+def forgive_user(telegram_user_id):
+    """Clear the waiting time after a self-deletion. True if there was one, False if not, None on failure."""
+    try:
+        return bool(supabase.rpc("forgive_deletion", {"p_telegram_user_id": telegram_user_id}).execute().data)
+    except Exception as e:
+        print(f"forgive failed: {type(e).__name__}")
+        return None
+
+
+def remove_user(telegram_user_id):
+    """Delete a user's account and data by Telegram id. Returns "removed", "not_found" or "error"."""
+    try:
+        user = get_user(telegram_user_id)
+        if user is None:
+            return "not_found"
+        delete_user_account(user["id"])
+        return "removed"
+    except Exception as e:
+        print(f"remove user failed: {type(e).__name__}")
+        return "error"
+
+
+def user_overview(telegram_user_id):
+    """What /admin user shows: {"registered", "status", "follows", "banned"}; None on failure. No titles, no names."""
+    try:
+        user = get_user(telegram_user_id)
+        banned = bool(_rows(
+            supabase.table("banned_telegram_ids").select("telegram_user_id")
+            .eq("telegram_user_id", telegram_user_id).limit(1).execute()
+        ))
+        follows = None
+        if user:
+            counted = supabase.table("user_subscriptions").select("id", count="exact").eq("user_id", user["id"]).limit(1).execute()
+            follows = getattr(counted, "count", None)
+            if follows is None:
+                follows = len(_rows(counted))
+        return {"registered": user is not None, "status": (user or {}).get("status"), "follows": follows, "banned": banned}
+    except Exception as e:
+        print(f"user overview failed: {type(e).__name__}")
+        return None
+
+
+# The admin settings: what each key accepts. /admin validates with these before writing app_state.
+REGISTRATION_MODES = ("open", "invite", "closed")
+MAX_USERS_LIMIT = 99999                      # the database reads whole numbers of up to 5 digits
+INVITE_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,64}$")     # what a Telegram deep link can carry
+
+
+def read_admin_settings():
+    """The settings /admin status shows, straight from app_state: {"invite_code_set": bool}; None on failure."""
+    try:
+        code = get_app_state("invite_code")
+    except Exception:
+        return None
+    return {"invite_code_set": bool((code or "").strip())}
+
+
+def get_invite_code():
+    """The stored invite code ("" when none), or None when it could not be read."""
+    try:
+        return (get_app_state("invite_code") or "").strip()
+    except Exception:
+        return None
+
+
+def last_scrape_age_minutes(now=None):
+    """Minutes since the newest site check finished (the latest last_ok_at or last_failed_at over all sites in
+    site_health), as a whole number. None when nothing was ever checked or it could not be read. Used by
+    /admin status so you can see at a glance that the scraper is alive."""
+    try:
+        response = _retry(
+            "reading site health",
+            lambda: supabase.table("site_health").select("last_ok_at, last_failed_at").execute(),
+            attempts=2,
+        )
+        newest = None
+        for row in _rows(response):
+            for key in ("last_ok_at", "last_failed_at"):
+                text = row.get(key)
+                if not text:
+                    continue
+                moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                if newest is None or moment > newest:
+                    newest = moment
+        if newest is None:
+            return None
+        now = now or datetime.now(timezone.utc)
+        return max(0, int((now - newest).total_seconds() // 60))
+    except Exception as e:
+        print(f"could not work out the last scrape time: {safe_error(e)}")
+        return None
+
+
+def novel_counts_by_site():
+    """[{"web_domain_name", "count"}] with how many novel rows each site has, for the digest's ceiling warning
+    (SA-001). One light count query per site, once a day. A site whose count cannot be read is left out; None when the
+    list of sites itself cannot be read. Counts only: no titles, no ids."""
+    try:
+        sites = fetch_websites()
+    except Exception:
+        return None
+    if not sites:
+        return None
+    counts = []
+    for site in sites:
+        try:
+            response = _retry(
+                "counting novels",
+                lambda site=site: supabase.table("novels").select("id", count="exact").eq("web_id", site["id"]).limit(1).execute(),
+                attempts=2,
+            )
+        except Exception:
+            continue
+        number = getattr(response, "count", None)
+        if number is None:
+            number = len(_rows(response))
+        counts.append({"web_domain_name": site.get("web_domain_name"), "count": number})
+    return counts

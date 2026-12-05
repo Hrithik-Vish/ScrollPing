@@ -14,8 +14,15 @@ from src import fetching
 URL = "https://example.org/"
 
 
-def make_response(status=200, text="<html>ok</html>"):
-    return types.SimpleNamespace(ok=status < 400, status_code=status, text=text)
+def make_response(status=200, text="<html>ok</html>", headers=None, chunks=None):
+    """A stand-in for a streamed requests.Response: iter_content yields the body in chunks, close() records."""
+    body = [text.encode("utf-8")] if chunks is None else list(chunks)
+    response = types.SimpleNamespace(
+        ok=status < 400, status_code=status, text=text, headers=dict(headers or {}), closed=False,
+    )
+    response.iter_content = lambda chunk_size=None: iter(body)
+    response.close = lambda: setattr(response, "closed", True)
+    return response
 
 
 class FakeGet:

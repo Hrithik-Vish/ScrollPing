@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urldefrag, urljoin, urlparse
@@ -6,7 +7,27 @@ from urllib.parse import unquote, urldefrag, urljoin, urlparse
 import soupsieve
 from bs4 import BeautifulSoup
 
-from src.novel_links import clean_title, normalize_host
+from src.novel_links import clean_title, has_unsafe_chars, normalize_host
+
+# The chapter columns (novels.latest_chap and pending_notifications.chapter) are numeric(7,2), so the database
+# cannot hold more than 99,999.99. A bigger number on a listing page is a date or id in a link, a typo, or
+# a hostile value (SA-005): it is never stored or queued.
+MAX_CHAPTER = 99999
+
+
+def valid_chapter(value):
+    """The chapter as a float when it is a real, finite number from 0 to MAX_CHAPTER, else None.
+    Accepts numbers and numeric text; rejects booleans, NaN, infinity (also what '1e999' turns into),
+    negatives and anything above MAX_CHAPTER."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0 or number > MAX_CHAPTER:
+        return None
+    return number
 
 def parse_html(file):
     soup = BeautifulSoup(file,"lxml")
@@ -104,10 +125,30 @@ def _normalise_slug(raw, rules):
     """unquote, lowercase, strip the site's hash suffix. The same normalisation novel_links applies
     to a pasted link, so the slug the scraper finds equals the slug stored for a user."""
     slug = unquote(raw or "").strip().lower()
+    if has_unsafe_chars(slug):
+        return ""                      # a control character or whitespace INSIDE the slug: not a usable slug (SA-008)
     strip_regex = rules.get("slug_hash_strip_regex")
     if strip_regex:
         slug = re.sub(strip_regex, "", slug)
     return slug
+
+
+def same_site_url(url, base_url):
+    """True only for a plain http(s) URL whose host is the site's own host (www-insensitive). Anything odd is refused:
+    user info (user@host), backslashes, whitespace or control characters, a port other than 80/443 or the site's own. Python and
+    browsers disagree about such URLs ('https://evil.com\\@site.com'), so they are not allowed to pass (SA-009)."""
+    try:
+        if not isinstance(url, str) or "\\" in url or has_unsafe_chars(url):
+            return False
+        parsed, base = urlparse(url), urlparse(base_url)
+        if parsed.scheme not in ("http", "https") or parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.port not in (None, 80, 443, base.port):          # the site's own port is fine, any other is not
+            return False
+        host = normalize_host(parsed.hostname)
+        return bool(host) and host == normalize_host(base.hostname)
+    except ValueError:
+        return False
 
 
 def _site_path(href, rules):
@@ -135,7 +176,7 @@ def _slug_from_link(href, rules):
 
 def parse_astro_island(html, rules, soup=None):
     """Read asura-style chapter data out of an <astro-island> props attribute.
-    Returns {"items", "titles", "skipped", "slug_mismatches"} or None when the island is missing or
+    Returns {"items", "titles", "skipped", "slug_mismatches", "invalid_chapters", "offsite_urls"} or None when the island is missing or
     malformed (more than half the entries unusable). Needs the whole site rules: base_url and
     slug_hash_strip_regex are used as well as lock_detection."""
     lock_rules = rules.get("lock_detection") or {}
@@ -171,7 +212,7 @@ def parse_astro_island(html, rules, soup=None):
     window = timedelta(hours=lock_rules.get("fallback_window_hours", DEFAULT_FALLBACK_WINDOW_HOURS))
     base_url = rules.get("base_url", "")
 
-    items, titles, skipped, mismatches = [], {}, 0, 0
+    items, titles, skipped, mismatches, invalid, offsite = [], {}, 0, 0, 0, 0
     for entry in entries:
         public_url = entry.get(f_url) if f_url else None
         slug_field = entry.get(f_slug) if f_slug else None
@@ -180,11 +221,17 @@ def parse_astro_island(html, rules, soup=None):
             skipped += 1
             continue
         try:
-            chapter = float(number)
-            chapter_text = _chapter_text(number)
+            float(number)
         except (TypeError, ValueError):
             skipped += 1
             continue
+        chapter = valid_chapter(number)
+        if chapter is None:
+            # a number, but not one the database can hold (huge, infinite, NaN, negative): counted apart from
+            # `skipped` so a few hostile entries cannot make a healthy island look malformed (SA-005)
+            invalid += 1
+            continue
+        chapter_text = _chapter_text(number)
 
         derived = None
         if isinstance(public_url, str) and public_url.strip():
@@ -201,6 +248,10 @@ def parse_astro_island(html, rules, soup=None):
             url = urljoin(base_url, f"{public_url.rstrip('/')}/chapter/{chapter_text}")
         else:
             url = urljoin(base_url, f"/comics/{slug}/chapter/{chapter_text}")
+
+        if not same_site_url(url, base_url):
+            offsite += 1               # the page data points the chapter at another host: never stored or sent (SA-009)
+            continue
 
         locked = bool(entry.get(f_locked))
         unlock = _parse_iso(entry.get(f_unlock)) if f_unlock else None
@@ -224,12 +275,14 @@ def parse_astro_island(html, rules, soup=None):
 
     if skipped * 2 > len(entries) or not items:
         return None
-    return {"items": items, "titles": titles, "skipped": skipped, "slug_mismatches": mismatches}
+    return {"items": items, "titles": titles, "skipped": skipped, "slug_mismatches": mismatches,
+            "invalid_chapters": invalid, "offsite_urls": offsite}
 
 
 def _chapter_from_href(href, rules):
     """(slug, chapter) for a chapter link, using the same segment_count / chapter_regex logic the
-    compile step has always used; None when the link is not a chapter link of this site."""
+    compile step has always used; None when the link is not a chapter link of this site.
+    The chapter is None when the link is a chapter link whose number the database cannot hold (SA-005)."""
     path = _site_path(href, rules)
     if path is None:
         return None
@@ -242,22 +295,27 @@ def _chapter_from_href(href, rules):
     slug = _normalise_slug(segments[1], rules)
     if not slug:
         return None
-    return slug, float(match.group(1))
+    return slug, valid_chapter(match.group(1))
 
 
-def _href_items(soup, rules, badge_rules):
+def _href_items(soup, rules, badge_rules, stats=None):
     """Chapter items from plain <a href> links. Fragments are dropped first (hive/vortex also link
     '/series/x/chapter-5#comment-123' to a chapter's comments, which must never become the chapter URL).
     Duplicate links (a chapter shown in several page sections) are merged; a chapter counts as locked
-    if any copy of its link carries the lock class."""
+    if any copy of its link carries the lock class. A link whose chapter number the database cannot hold is
+    dropped; when `stats` is given, the number of such links is added to stats["invalid_chapters"]."""
     locked_class = (badge_rules or {}).get("locked_class")
     by_href = {}
+    invalid = set()
     for anchor in soup.find_all("a", href=True):
         href = urldefrag(anchor["href"])[0]
         found = _chapter_from_href(href, rules)
         if found is None:
             continue
         slug, chapter = found
+        if chapter is None:
+            invalid.add(href)
+            continue
         locked = (locked_class in (anchor.get("class") or [])) if locked_class else False
         if href in by_href:
             by_href[href]["locked"] = by_href[href]["locked"] or locked
@@ -266,6 +324,8 @@ def _href_items(soup, rules, badge_rules):
             "href": href, "chapter_text": None, "locked": locked, "title": None,
             "slug": slug, "chapter": chapter, "unlock_at": None,
         }
+    if stats is not None:
+        stats["invalid_chapters"] = stats.get("invalid_chapters", 0) + len(invalid)
     return list(by_href.values())
 
 
@@ -294,8 +354,9 @@ def _badge_lock_diagnostic(soup, badge_rules):
     return "missing" if icons > 0 and classed == 0 else "ok"
 
 
-def _parse_li_block_page(soup, rules):
+def _parse_li_block_page(soup, rules, stats=None):
     items, titles = [], {}
+    invalid = 0
     chapter_re = re.compile(rules["chapter_regex"])
     for block in soup.select(rules["item_selector"]):
         identity_tag = block.select_one(rules["identity_selector"])
@@ -315,20 +376,28 @@ def _parse_li_block_page(soup, rules):
         if not identity or not chapter_text:
             continue
         match = chapter_re.search(chapter_text)
-        chapter = float(match.group(1).replace("-", ".")) if match else None
+        chapter = None
+        if match:
+            chapter = valid_chapter(match.group(1).replace("-", "."))
+            if chapter is None:
+                invalid += 1                     # e.g. 'Chapter 99999999' or '1-2-3' (SA-005)
+                continue
         items.append({
             "href": identity, "chapter_text": chapter_text, "locked": False, "title": title,
             "slug": slug, "chapter": chapter, "unlock_at": None,
         })
+    if stats is not None:
+        stats["invalid_chapters"] = stats.get("invalid_chapters", 0) + invalid
     return items, titles
 
 
 def parse_page(html, rules):
     soup = BeautifulSoup(html, "lxml")
     diagnostics = {"items": 0, "titles": 0, "lock": "n/a"}
+    stats = {"invalid_chapters": 0, "offsite_urls": 0}
 
     if rules.get("mode") == "html_li_block":
-        items, titles = _parse_li_block_page(soup, rules)
+        items, titles = _parse_li_block_page(soup, rules, stats)
     elif rules.get("lock_detection"):
         island = parse_astro_island(html, rules, soup=soup)
         if island is not None:
@@ -336,16 +405,18 @@ def parse_page(html, rules):
             diagnostics["lock"] = "ok"
             diagnostics["skipped_entries"] = island["skipped"]
             diagnostics["slug_mismatches"] = island["slug_mismatches"]
+            stats["invalid_chapters"] += island["invalid_chapters"]
+            stats["offsite_urls"] += island["offsite_urls"]
         else:
             # Island missing or malformed: alerts must still work, so fall back to plain links.
-            items = _href_items(soup, rules, None)
+            items = _href_items(soup, rules, None, stats)
             for item in items:
                 item["locked"] = None
             titles = {}
             diagnostics["lock"] = "missing"
     else:
         badge_rules = rules.get("lock_badge")
-        items = _href_items(soup, rules, badge_rules)
+        items = _href_items(soup, rules, badge_rules, stats)
         titles = _selector_titles(soup, rules)
         if badge_rules:
             diagnostics["lock"] = _badge_lock_diagnostic(soup, badge_rules)
@@ -355,6 +426,10 @@ def parse_page(html, rules):
             item["title"] = titles.get(item["slug"])
     diagnostics["items"] = len(items)
     diagnostics["titles"] = len(titles)
+    if stats["invalid_chapters"]:
+        diagnostics["invalid_chapters"] = stats["invalid_chapters"]       # only present when there were some
+    if stats["offsite_urls"]:
+        diagnostics["offsite_urls"] = stats["offsite_urls"]
     return {"items": items, "titles": titles, "diagnostics": diagnostics}
 
 
@@ -365,7 +440,8 @@ def classify_site(diagnostics, fetched_ok, exception):
         return "failed"
     if diagnostics.get("items", 0) == 0:
         return "failed"
-    if diagnostics.get("titles", 0) == 0 or diagnostics.get("lock") == "missing":
+    if diagnostics.get("titles", 0) == 0 or diagnostics.get("lock") == "missing" \
+            or diagnostics.get("invalid_chapters", 0) > 0 or diagnostics.get("offsite_urls", 0) > 0:
         return "degraded"
     return "ok"
 

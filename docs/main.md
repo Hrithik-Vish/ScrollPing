@@ -20,7 +20,8 @@ Runs one full cycle: gather what changed on every tracked site → decide who mu
 10. **Deliver.** `dispatch_queue(rules=...)` claims due rows (500 at a time, at most 10 passes), groups them per Telegram user, and hands them to [[telegramMessenger]].`send_all`, which acknowledges every outcome through a `QueueDelivery`. Runs even on a quiet run, because the queue also holds retries and delayed unlocks from earlier runs. **It stops after the first pass in which any row was given back** (a transient failure): a released row is `pending` and due again at once, so another pass in the same run would claim it again, and every claim counts an attempt. Without this rule an outage of a minute or two burned the whole attempt cap and marked the alerts dead; now a failing row is claimed once per run and keeps its attempts for the following hourly runs. `InvalidToken`, a missing token and any unexpected error each print a message and set `notify_failed`.
 11. **Admin step.** `run_admin_tasks(rules, now)`: alerts for sites that failed three or more runs in a row, and the daily digest when due (see below). Wrapped in `try/except`: a problem here never fails an otherwise good run.
 12. **Close the log.** `update_scraper_logs(row_id)` flips the row to `success`. This happens even after a fatal send problem: the scrape and database work did finish.
-13. If `notify_failed`, `sys.exit(1)` (after step 12), so the GitHub Actions run shows red.
+13. **Heartbeat.** If nothing went wrong with sending (`not notify_failed`), `heartbeat.ping()` tells the external monitor this run finished cleanly. Off unless `HEARTBEAT_URL` is set; a failed ping prints only the error class and never fails the run (see *The dead-man's switch* below).
+14. If `notify_failed`, `sys.exit(1)` (after steps 12 and 13), so the GitHub Actions run shows red and the monitor hears nothing.
 
 ### Why the order is what it is
 - **Queue before novels.** Previously the novel was updated first and a crash before sending lost the alert for good. Now the alert exists in the database before anything is advanced. A crash between steps 8 and 9 costs nothing: the next run detects the chapter again, and the queue's unique key `(user_id, novel_id, chapter)` makes the re-insert a no-op.
@@ -39,10 +40,10 @@ Loops the sites one at a time and returns one result object each. Each site runs
 1. No rules for the site, or a `mode` not in `SUPPORTED_MODES` → status `skipped`, **before any network call**.
 2. [[fetching]].`fetch_html` through `retry()` (3 attempts); nothing returned → `failed`, error `fetch failed`.
 3. [[parsing]].`parse_page` → items, titles, diagnostics; [[parsing]].`classify_site` turns the diagnostics into `ok` / `degraded` / `failed`. No items on the page → `failed` (a "latest updates" page always has some), and the database is not even asked.
-4. [[database]].`fetch_novels` through `retry()`; a site with no tracked novels is still a healthy scrape.
+4. [[database]].`fetch_novels` through `retry()`; a site with no tracked novels (`[]`) is still a healthy scrape. A failed read (`None`) is not the same thing: the site is marked `degraded` with `could not read the tracked novels` and nothing is compared this run.
 5. Compile (below) → rows; `find_title_updates` → title updates; print the untracked links (at most 25 per site, then a count).
 
-Status meanings: `ok`; `degraded` (the page parsed but titles or lock detection are missing: alerts still work, the health row says why); `failed`; `skipped` (never recorded in site health).
+Status meanings: `ok`; `degraded` (the page parsed but titles or lock detection are missing, some chapter numbers were out of range and dropped, or the tracked novels could not be read: alerts still work for everything else, the health row says why); `failed`; `skipped` (never recorded in site health).
 
 **`compilation_fnct(items, fetched_novels, rules)`** (mode `html`) and **`compilation_fnct_li_block(...)`** (mode `html_li_block`, mgeko)
 Pure. Both consume the **items** `parse_page` produced, so link parsing no longer happens here. For every tracked slug they keep the item with the highest chapter (the first one seen wins a tie) and emit a row only if it is newer than the database's `latest_chap`. A row is
@@ -90,3 +91,9 @@ Generic wrapper: calls `func`, and on any exception sleeps 5 seconds and tries a
 
 ## Related notes
 [[database]] · [[fetching]] · [[parsing]] · [[scheduling]] · [[admin]] · [[telegramMessenger]] · [[bot]] · [[schema]] · [[pytest]] · [[site_parse_rules.json]]
+
+## The sending switch
+`dispatch_queue` first reads `sending_paused_state()`. Only `False` lets it claim and send; `True` (the admin ran `/admin pause`) and `None` (the switch could not be read) both send nothing that run and print one line. Scraping, queueing and the health rows are unaffected. Queue rows that wait more than 24 hours past due expire as always, so a pause longer than a day drops those alerts.
+
+## The dead-man's switch (heartbeat)
+The failure alerts and the daily digest are sent by the scraper itself, so if the scraper stops running altogether nothing would say so. `src/heartbeat.py` lets each clean run ping a monitor that lives somewhere else. Set the environment variable `HEARTBEAT_URL` (an `https://` URL; in GitHub it is the secret `HEARTBEAT_URL` of the `production` environment) and create the matching check at a service such as healthchecks.io: expect one ping per hour, grace period 2 to 3 hours, notify you by email or Telegram. With the variable unset nothing is sent. The URL is a secret: it is never printed, and any ping problem prints only the error class. A run that stops early, crashes or cannot send does not ping, so the monitor notices those too.

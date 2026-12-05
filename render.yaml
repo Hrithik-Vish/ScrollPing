@@ -19,6 +19,8 @@ services:
         sync: false
       - key: SUPABASE_SECRET_KEY
         sync: false
+      - key: ADMIN_TELEGRAM_USER_IDS    # the bot service needs it for /admin and the backlog alarm (comma-separated ids)
+        sync: false
       - key: SUPABASE_PUBLISHABLE_KEY
         sync: false
       - key: TELEGRAM_BOT_TOKEN

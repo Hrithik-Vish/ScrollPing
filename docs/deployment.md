@@ -82,5 +82,40 @@ It listens on `HEALTH_PORT`, or on `PORT`, which Render sets (10000 by default);
 4. **Merge to `main`.** This starts two things at once: the bot redeploys on Render when CI passes, and the next scheduled scraper run uses the new code. Watch the first few runs in the Actions tab and the admin digest.
 5. **Rolling back.** Revert the merge; the old code works with the new schema. Be aware that rows already in `pending_notifications` are then no longer delivered or recovered (the old code does not know the queue); they expire on their own through the retention job, and the novels they refer to were already advanced, so those few alerts would be lost. This is another reason to do the local run first.
 
+## Rolling out the follow limits and the permission lockdown (migrations 003 and 004)
+Order matters.
+1. **Back up and rehearse.** Take a database dump, then apply both migrations on a throwaway project and run their test scripts there (`003_subscription_rules_tests.sql`, `004_lock_down_grants_tests.sql`, `grant_test.sql`).
+2. **003 before the code.** Run `docs/migrations/003_subscription_rules.sql` in the SQL editor of the real project. The code that is live keeps working: the total limit is the same 50, and the never-seen limit starts at 1000, which that code never reaches. If the script stops with a message about the cron jobs, follow the instructions in its header.
+3. **Deploy the code** that calls `subscribe_to_novel` (the bot redeploys on Render when CI passes) and check that adding a novel still works.
+4. **Lower the never-seen limit:** `update public.app_state set value = '10', updated_at = now() where key = 'default_unseen_cap';`. A different limit for one person is a row in `user_caps`.
+5. **004 next**, then `docs/migrations/grant_test.sql` (an empty result means pass). Confirm the bot answers and that one scraper run still passes: both use the secret key, which 004 does not touch.
+6. **Rolling back** goes in the reverse order: `004_lock_down_grants_rollback.sql`, then the previous code, then `003_subscription_rules_rollback.sql`. Rolling back 003 also drops `user_caps` and puts the two cron commands it saved back.
+
 ## Related notes
 [[bot]] · [[main]] · [[admin]] · [[pytest]] · [[schema]]
+
+The order of a release and how to roll it back is in [[release-process]].
+
+## Rolling out registration controls and /admin (migration 005)
+1. **Rehearse.** On the throwaway project run `docs/migrations/005_registration_controls.sql`, then the blocks of `005_registration_controls_tests.sql` one at a time (every row `ok = true`), then `grant_test.sql` (empty result).
+2. **005 before the code.** Run `005_registration_controls.sql` in the SQL editor of the real project. The live code keeps working (mode `open`, limit 100). Change the seeds if you want (`/admin` can do it later).
+3. **Add `ADMIN_TELEGRAM_USER_IDS` to the bot service in Render** (comma-separated Telegram ids; the scraper already has it as a GitHub secret). Without it `/admin` answers like an unknown command and there is no backlog alarm.
+4. **Deploy the code** (merge to `main`; Render deploys after CI passes), then send `/admin` from your account: you should get the list of admin commands. A second account must get the normal unknown-command answer.
+5. **Rolling back:** the previous code first, then `005_registration_controls_rollback.sql` (drops the ban list and the cooldown records).
+6. Dispatch checks the switch on every run: `/admin pause` then trigger a run and look for `sending is paused by the admin switch`; `/admin resume` to undo.
+
+## Structural checks and the contact address
+- Run `docs/migrations/schema_checks.sql` in the SQL editor after any migration that adds a table (and before each launch step). An **empty result** means every foreign key to `users` cascades and account deletion is complete. Rows are listed only for problems; a row about leftover sign-up accounts is informational.
+- The address in the privacy note is `CONTACT_EMAIL` in `src/bot.py` (one place) and `docs/privacy.md`. Replace the example address in both before the public launch; `tests/test_hardening.py` fails if the two differ.
+- Logs never contain exception messages: failures print the error class and where they happened. For one local run that needs the full traceback set `SCROLLPING_DEBUG=1` (masked). Do not set it in GitHub Actions.
+
+## Repository files and GitHub settings (SA-006, SA-011, SA-012, SA-027)
+- **Workflows are pinned.** Every action in `.github/workflows` is pinned to a full commit SHA with the tag in a comment, and every workflow has a read-only token. Dependabot (`.github/dependabot.yml`) opens one weekly pull request per outdated action or Python package; review each one, because the scraper job and the bot run with secrets.
+- **Two requirements files.** `requirements.txt` is runtime only (scraper job and Render). `requirements-dev.txt` adds pytest and is what CI and the dev container install, so a test package is never present where the secrets are. Locally use `pip install -r requirements-dev.txt`.
+- **Secrets live in a GitHub Environment.** `scraper.yml` runs its job in the environment `production`. Set it up in this order, so nothing stops working in between:
+  1. Settings > Environments > New environment `production`; *Deployment branches and tags*: **Selected branches: `main`**; no required reviewers (they would block the unattended runs).
+  2. Add the secrets `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `TELEGRAM_BOT_TOKEN`, `ADMIN_TELEGRAM_USER_IDS` (and `HEARTBEAT_URL` when you have one) to that environment.
+  3. Merge the workflow change and watch one run succeed (repository-level secrets still work until step 4).
+  4. Delete the repository-level secrets and any stray empty environment. A run started on a branch other than `main` can no longer read any secret.
+- **The leftover capture workflow** (`runner_capture_test.yml`, SA-012) is a one-off experiment: delete it and `scripts/runner_capture_check.py` with `git rm`. Until then it is locked down like the others (read-only token, pinned, no secrets, no artifact upload).
+- **Dead-man's switch.** See *The dead-man's switch* in [[main]]: create a monitor, expect one ping per hour, grace 2 to 3 hours, and store its URL as the `HEARTBEAT_URL` secret. cron-job.org failure emails cover a rejected dispatch; the monitor covers everything else.

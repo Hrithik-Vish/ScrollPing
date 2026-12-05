@@ -185,7 +185,7 @@ def test_subscribers_query_shape_and_flattened_result(db):
 
     first = client.calls[0]
     assert first.name == "user_subscriptions"
-    assert first.first("select")[0] == ("novel_id, user_id, alert_timing, users!inner(telegram_user_id)",)
+    assert first.first("select")[0] == ("id, novel_id, user_id, alert_timing, users!inner(telegram_user_id)",)   # id: paging key
     assert first.first("in_")[0] == ("novel_id", ["n1"])
     assert ("reading_status", "reading") in [a for a, _ in first.op("eq")]
     assert ("users.status", "active") in [a for a, _ in first.op("eq")]
@@ -203,7 +203,7 @@ def test_tier_query_is_limited_to_those_users_and_the_sites_involved(db):
     database.fetch_subscribers_with_preferences(["n1", "n2"], {"n1": "w1", "n2": "w1", "n9": "w9"})
     tier_call = client.calls[1]
     assert tier_call.name == "user_site_tiers"
-    assert tier_call.first("select")[0] == ("user_id, web_id, tier",)
+    assert tier_call.first("select")[0] == ("id, user_id, web_id, tier",)                                      # id: paging key
     ins = dict(a for a, _ in tier_call.op("in_"))
     assert ins["user_id"] == ["u1", "u2"] and ins["web_id"] == ["w1"]       # w9 belongs to an unrelated novel
 
@@ -326,11 +326,14 @@ def test_insert_queue_records_rejects_a_record_missing_required_fields_before_an
 
 
 def test_a_failed_batch_is_reported_and_the_next_batch_is_still_tried(db):
+    # Batch 1 (500 rows, novel n_a) fails all 3 attempts and then every split attempt too (a real outage), so it is
+    # reported as failed after a bounded number of calls; batch 2 (5 rows, n_b) is still tried and written.
     records = [record(i, novel_id="n_a") for i in range(500)] + [record(i + 500, novel_id="n_b") for i in range(5)]
-    client = db(Boom("x"), Boom("x"), Boom("x"), [{"id": 1}] * 5)
+    client = db(*([Boom("x")] * (3 + database.ISOLATION_GIVE_UP_AFTER)), [{"id": 1}] * 5)
     result = database.insert_queue_records(records)
     assert result["failed"] == 500 and result["failed_novel_ids"] == {"n_a"} and result["inserted"] == 5
-    assert len(client.calls) == 4
+    assert len(client.calls) <= 3 + database.ISOLATION_GIVE_UP_AFTER + 1
+    assert len(client.calls[-1].first("upsert")[0][0]) == 5
 
 
 def test_insert_queue_records_retries_a_transient_failure(db):

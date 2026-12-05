@@ -33,3 +33,9 @@ Error: fetch failed
 
 ## Related notes
 [[main]] · [[telegramMessenger]] · [[database]] · [[schema]] · [[scheduling]] · [[deployment]]
+
+## Users line and the pause banner
+`build_digest` takes an optional `user_counts` (from [[database]].`get_user_counts`). When given, the digest ends with one line: total users (active and paused), the user limit, the registration mode and the number of banned ids. If sending is paused, a `Sending is PAUSED` line is the first thing under the title. Without `user_counts` the digest is exactly as before. Counts only, nothing about individual users.
+
+## Novel ceiling warning
+`build_digest` also takes an optional `novel_counts` (from [[database]].`novel_counts_by_site`: one light count per site, once a day). A site at or above 80% of `NOVEL_CEILING_PER_SITE` (5,000 novel rows) gets one warning line with the numbers (`... tracks 4,300 of 5,000 novels (86%), close to the limit`; `over the limit` from 100%). Nothing is printed when every site is comfortably below, and the digest is unchanged without the argument. This is a tripwire: the never-seen follows are already bounded by the user limit times the per-user never-seen limit, and every read of the novel table is paged, so growth cannot hide real novels.

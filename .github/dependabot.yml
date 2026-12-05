@@ -1,0 +1,26 @@
+# Version-update pull requests for GitHub Actions and Python packages (SA-006). One pull request per package, so each
+# upgrade is reviewed on its own: the scraper job and the bot run with secrets, and a malicious release of a package
+# runs there. Dependabot ALERTS (known-vulnerable versions) are a separate setting and stay on.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Asia/Kolkata"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Asia/Kolkata"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"

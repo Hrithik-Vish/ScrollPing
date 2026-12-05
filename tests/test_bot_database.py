@@ -7,6 +7,7 @@ to raise). Every call chain is logged, so tests can check exactly what was sent.
 from types import SimpleNamespace
 
 import pytest
+from postgrest.exceptions import APIError
 
 from src import database
 
@@ -39,6 +40,22 @@ class FakeQuery:
         return [(args, kwargs) for n, args, kwargs in self.ops if n == name]
 
 
+class FakeRpc:
+    """client.rpc(name, params).execute(). params is required, exactly as in the installed library."""
+
+    def __init__(self, client, name, params):
+        self.client = client
+        self.name = name
+        self.params = params
+
+    def execute(self):
+        self.client.log.append(("rpc:" + self.name, self.params))
+        response = self.client.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return Result(response)
+
+
 class FakeAdmin:
     def __init__(self, client):
         self.client = client
@@ -66,6 +83,9 @@ class FakeSupabase:
 
     def table(self, name):
         return FakeQuery(self, name)
+
+    def rpc(self, name, params):
+        return FakeRpc(self, name, params)
 
 
 class UniqueViolation(Exception):
@@ -134,7 +154,8 @@ def test_create_user_returns_existing_row_on_a_unique_violation(fake):
     assert ("delete_user", "auth-1") in client.auth_calls
 
 
-def test_create_user_still_raises_if_cleanup_also_fails(fake):
+def test_create_user_still_raises_if_cleanup_also_fails(fake, monkeypatch):
+    monkeypatch.setattr(database.time, "sleep", lambda seconds: None)       # the cleanup is retried 3 times (SA-015)
     client = fake(RuntimeError("insert failed"))
     client.delete_error = RuntimeError("cleanup failed")
 
@@ -200,73 +221,114 @@ def test_get_or_create_website_survives_a_race(fake):
 
 # ------------------------------------------------------------------ subscribe_user_to_novel
 
-def test_subscribe_new_novel_creates_it_without_latest_chap(fake):
-    client = fake(
-        [],                      # 0 current subscriptions
-        [{"id": "w1"}],          # website exists
-        [],                      # novel does not exist
-        [{"id": "n1"}],          # novel insert
-        [{"id": "s1"}],          # subscription insert
-    )
-
-    assert database.subscribe_user_to_novel("u1", "https://hivetoons.org/", "some-novel", 20) == "added"
-
-    novel_payload = ops_of(client, 3, "insert")[0][0][0]
-    assert novel_payload["web_id"] == "w1"
-    assert novel_payload["novel_name"] == "some-novel"
-    assert "latest_chap" not in novel_payload          # None would bypass the -1 column default
-    assert novel_payload["updated_at"]                 # lets the 97-day cron expire dead slugs
-    assert ops_of(client, 4, "insert")[0][0][0] == {"user_id": "u1", "novel_id": "n1"}
+def database_error(message, code="P0001"):
+    """An error the way the installed client raises it for a RAISE EXCEPTION in the database."""
+    return APIError({"message": message, "code": code, "hint": None, "details": None})
 
 
-def test_subscribe_existing_novel_does_not_create_it_again(fake):
-    client = fake([], [{"id": "w1"}], [{"id": "n1"}], [], [{"id": "s1"}])
+def test_subscribe_is_one_database_function_call_after_resolving_the_website(fake):
+    client = fake([{"id": "w1"}], "added")
 
-    assert database.subscribe_user_to_novel("u1", "k", "some-novel", 20) == "added"
-    assert [table for table, ops in client.log] == [
-        "user_subscriptions", "websites", "novels", "user_subscriptions", "user_subscriptions",
-    ]
+    assert database.subscribe_user_to_novel("u1", "https://hivetoons.org/", "some-novel") == "added"
 
-
-def test_subscribe_reports_already_subscribed(fake):
-    client = fake([{"id": "s1"}], [{"id": "w1"}], [{"id": "n1"}], [{"id": "s1"}])
-
-    assert database.subscribe_user_to_novel("u1", "k", "some-novel", 20) == "already_subscribed"
-    assert len(client.log) == 4                         # nothing inserted
+    assert [name for name, _ in client.log] == ["websites", "rpc:subscribe_to_novel"]
+    assert client.log[1][1] == {"p_user_id": "u1", "p_web_id": "w1", "p_slug": "some-novel"}
 
 
-def test_subscribe_at_the_cap_refuses_without_creating_a_novel(fake):
-    client = fake([{"id": f"s{i}"} for i in range(20)], [{"id": "w1"}], [])
+def test_subscribe_creates_the_website_row_when_it_is_missing(fake):
+    client = fake([], [{"id": "w2"}], "added")           # no website, insert, then the follow call
 
-    assert database.subscribe_user_to_novel("u1", "k", "new-novel", 20) == "limit_reached"
-    assert [table for table, ops in client.log] == ["user_subscriptions", "websites", "novels"]
-
-
-def test_subscribe_at_the_cap_still_says_already_subscribed_for_a_followed_novel(fake):
-    fake([{"id": f"s{i}"} for i in range(20)], [{"id": "w1"}], [{"id": "n1"}], [{"id": "s1"}])
-    assert database.subscribe_user_to_novel("u1", "k", "followed", 20) == "already_subscribed"
+    assert database.subscribe_user_to_novel("u1", "k", "some-novel") == "added"
+    assert client.log[-1][1]["p_web_id"] == "w2"
 
 
-def test_subscribe_just_below_the_cap_is_allowed(fake):
-    fake([{"id": f"s{i}"} for i in range(19)], [{"id": "w1"}], [{"id": "n1"}], [], [{"id": "s"}])
-    assert database.subscribe_user_to_novel("u1", "k", "x", 20) == "added"
+@pytest.mark.parametrize("code", ["added", "already_subscribed", "limit_reached", "unseen_limit_reached"])
+def test_subscribe_returns_each_of_the_four_codes(fake, code):
+    fake([{"id": "w1"}], code)
+    assert database.subscribe_user_to_novel("u1", "k", "x") == code
 
 
-def test_subscribe_unique_violation_on_the_link_means_already_subscribed(fake):
-    fake([], [{"id": "w1"}], [{"id": "n1"}], [], UniqueViolation("duplicate key"))
-    assert database.subscribe_user_to_novel("u1", "k", "x", 20) == "already_subscribed"
-
-
-def test_subscribe_novel_creation_race_reuses_the_winner(fake):
-    client = fake([], [{"id": "w1"}], [], UniqueViolation("dup"), [{"id": "n7"}], [{"id": "s"}])
-    assert database.subscribe_user_to_novel("u1", "k", "x", 20) == "added"
-    assert ops_of(client, 5, "insert")[0][0][0] == {"user_id": "u1", "novel_id": "n7"}
-
-
-def test_subscribe_propagates_real_database_errors(fake):
-    fake([], [{"id": "w1"}], [], RuntimeError("db down"))
-    with pytest.raises(RuntimeError):
+def test_subscribe_no_longer_takes_a_limit_argument(fake):
+    fake([{"id": "w1"}], "added")
+    with pytest.raises(TypeError):
         database.subscribe_user_to_novel("u1", "k", "x", 20)
+
+
+@pytest.mark.parametrize("error, expected", [
+    (database_error("subscription_limit_reached"), "limit_reached"),
+    (database_error("unseen_limit_reached"), "unseen_limit_reached"),
+    (Exception("subscription_limit_reached"), "limit_reached"),       # a plain exception with the exact text
+    (Exception("  unseen_limit_reached "), "unseen_limit_reached"),
+])
+def test_subscribe_maps_the_triggers_refusal_to_the_same_codes(fake, error, expected):
+    fake([{"id": "w1"}], error)
+    assert database.subscribe_user_to_novel("u1", "k", "x") == expected
+
+
+@pytest.mark.parametrize("error", [
+    database_error("invalid_slug"),
+    database_error("subscription_limit_reached_somehow_else"),          # exact text only, no look-alikes
+    database_error("permission denied for function subscribe_to_novel", code="42501"),
+    RuntimeError("db down"),
+    Exception("the words subscription_limit_reached appear inside a longer message"),
+])
+def test_subscribe_raises_every_other_database_error(fake, error):
+    fake([{"id": "w1"}], error)
+    with pytest.raises(type(error)):
+        database.subscribe_user_to_novel("u1", "k", "x")
+
+
+@pytest.mark.parametrize("answer", ["weird", "", None, ["added"], {"result": "added"}, 1])
+def test_subscribe_raises_on_an_answer_that_is_not_one_of_the_four_codes(fake, answer):
+    fake([{"id": "w1"}], answer)
+    with pytest.raises(RuntimeError):
+        database.subscribe_user_to_novel("u1", "k", "x")
+
+
+def test_subscribe_does_not_swallow_a_failure_to_find_the_website(fake):
+    client = fake(RuntimeError("db down"))
+    with pytest.raises(RuntimeError):
+        database.subscribe_user_to_novel("u1", "k", "x")
+    assert client.log[0][0] == "websites"                # the follow call was never made
+
+
+# ------------------------------------------------------------------ get_subscription_limits
+
+def test_limits_are_read_from_the_database_function(fake):
+    client = fake([{"total_cap": 30, "unseen_cap": 4}])
+    assert database.get_subscription_limits("u1") == (30, 4)
+    assert client.log == [("rpc:get_subscription_limits", {"p_user_id": "u1"})]
+
+
+def test_limits_accept_a_single_object_answer_and_numeric_strings(fake):
+    fake({"total_cap": "1000", "unseen_cap": 1000})
+    assert database.get_subscription_limits("u1") == (1000, 1000)
+
+
+def test_a_limit_of_zero_is_a_real_limit_not_a_failure(fake):
+    fake([{"total_cap": 0, "unseen_cap": 0}])
+    assert database.get_subscription_limits("u1") == (0, 0)
+
+
+@pytest.mark.parametrize("answer", [
+    RuntimeError("db down"),
+    database_error("permission denied for function get_subscription_limits", code="42501"),
+    [], None,
+    [{"total_cap": 30}], [{"unseen_cap": 4}],
+    [{"total_cap": None, "unseen_cap": 4}], [{"total_cap": "many", "unseen_cap": 4}],
+    [{"total_cap": -1, "unseen_cap": 4}], [{"total_cap": 30, "unseen_cap": -5}],
+])
+def test_limits_fall_back_to_the_defaults_and_never_raise(fake, answer):
+    fake(answer)
+    assert database.get_subscription_limits("u1") == (database.DEFAULT_SUBSCRIPTION_CAP, database.DEFAULT_UNSEEN_CAP)
+
+
+def test_the_default_limits_match_the_documented_numbers():
+    assert (database.DEFAULT_SUBSCRIPTION_CAP, database.DEFAULT_UNSEEN_CAP) == (50, 10)
+
+
+def test_the_old_follow_helpers_are_gone():
+    assert not hasattr(database, "_find_novel") and not hasattr(database, "_create_novel")
 
 
 # ------------------------------------------------------------------ list / remove / status
