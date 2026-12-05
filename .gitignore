@@ -10,3 +10,7 @@ docker-output/
 docs/.obsidian/
 for_claude.txt
 throwaway_script.py
+setup/
+burnin.env
+.env.test
+Hidden/
