@@ -5,7 +5,8 @@ import sys
 import traceback
 from datetime import datetime, timezone
 from src import admin
-from src import database
+from src import database, heartbeat
+from src.safelog import log_failure, safe_error
 from src import fetching
 from src import parsing
 from src import scheduling
@@ -34,10 +35,10 @@ def retry(func, max_attempts, *args):
             return func(*args)
         except Exception as e:
             if attempts < max_attempts:
-                print(f"Retrying, while performing: {func} an error: {e} occured, attempt: {attempts}")
+                print(f"Retrying, while performing: {getattr(func, '__name__', 'a call')}, {safe_error(e)}, attempt: {attempts}")
                 time.sleep(5)
             else: 
-                print(f"coudn't resolve the issue, error: {e}, max attempts reached, please try again")
+                print(f"coudn't resolve the issue, {safe_error(e)}, max attempts reached, please try again")
                 return []
 
 
@@ -141,13 +142,26 @@ def _site_result(site_id, web_url, status="ok", error=None):
 
 def _status_error(status, diagnostics):
     """A short reason for the health table: no URLs, no names."""
+    invalid = diagnostics.get("invalid_chapters", 0)
+    offsite = diagnostics.get("offsite_urls", 0)
     if status == "failed":
+        dropped = []
+        if invalid:
+            dropped.append(f"{invalid} chapter number(s) out of range")
+        if offsite:
+            dropped.append(f"{offsite} chapter link(s) pointing off-site")
+        if dropped:
+            return f"no chapter items found ({'; '.join(dropped)})"
         return "no chapter items found"
     reasons = []
     if diagnostics.get("titles", 0) == 0:
         reasons.append("no titles found")
     if diagnostics.get("lock") == "missing":
         reasons.append("lock detection missing")
+    if invalid:
+        reasons.append(f"{invalid} chapter number(s) out of range")
+    if offsite:
+        reasons.append(f"{offsite} chapter link(s) pointing off-site")
     return "; ".join(reasons) or None
 
 
@@ -178,6 +192,14 @@ def process_website(site_id, web_url, site_parse_rules):
         return result
 
     novels_list = retry(database.fetch_novels, max_attempts, site_id)
+    if novels_list is None:
+        # The read itself failed (None), which is not the same as "nothing tracked" ([]). Comparing against a
+        # list that could not be read would silently skip every novel on the site, so say so in the health row.
+        print(f"{site_id}: {web_url}: could not read the tracked novels, nothing compared this run")
+        result["status"] = "degraded"
+        reason = "could not read the tracked novels"
+        result["error"] = f"{result['error']}; {reason}" if result["error"] else reason
+        return result
     if not novels_list:
         return result                       # nothing tracked on this site: nothing to compare
 
@@ -210,7 +232,7 @@ def finding_updated_novels(site_id_list, web_url_list, site_parse_rules):
             results.append(process_website(site_id, web_url, site_parse_rules))
         except Exception as exc:
             print(f"{site_id}: {web_url}: unexpected error, skipping this site for this run")
-            traceback.print_exc()
+            log_failure("site", exc)
             results.append(_site_result(site_id, web_url, "failed", type(exc).__name__))
     return results
 
@@ -273,6 +295,16 @@ def dispatch_queue(delivery=None, rules=None):
     is allowed to live. If more rows were still due than one pass can claim, they wait for the next run."""
     delivery = delivery or QueueDelivery()
     total = {key: 0 for key in SUMMARY_KEYS}
+
+    # The admin's pause switch (/admin pause). Scraping and queueing carry on; only the sending stops. It sends only
+    # when the flag reads "off": if the flag cannot be read, the database is most likely down and claiming would
+    # fail anyway, so holding back is the safe side. Rows that wait over 24 hours past due expire, as always.
+    paused = database.sending_paused_state()
+    if paused is not False:
+        print("dispatch: sending is paused by the admin switch, nothing sent this run" if paused
+              else "dispatch: could not read the pause switch, nothing sent this run")
+        return total
+
     for _ in range(MAX_DISPATCH_PASSES):
         claimed = database.claim_due(CLAIM_BATCH)
         if not claimed:
@@ -314,7 +346,8 @@ def run_admin_tasks(rules, now):
         return
     if not admin.digest_due(now, last_sent):
         return
-    text = admin.build_digest(database.fetch_site_health_rows(), database.queue_stats(), now, rules)
+    text = admin.build_digest(database.fetch_site_health_rows(), database.queue_stats(), now, rules,
+                              user_counts=database.get_user_counts(), novel_counts=database.novel_counts_by_site())
     result = telegramMessenger.send_admin(admin_ids, text)
     if result["delivered"] > 0:
         stored = database.set_app_state(admin.DIGEST_STATE_KEY, now.isoformat())
@@ -416,10 +449,10 @@ def run():
         print("telegram: bot token was rejected, no notifications were sent")
         notify_failed = True
     except RuntimeError as exc:
-        print(f"telegram: not configured: {exc}")
+        print(f"telegram: not configured: {safe_error(exc)}")
         notify_failed = True
-    except Exception:
-        traceback.print_exc()
+    except Exception as exc:
+        log_failure("telegram dispatch", exc)
         notify_failed = True
 
     # 11  admin alerts and the daily digest (a failure here never fails the run)
@@ -427,12 +460,17 @@ def run():
         run_admin_tasks(site_parse_rules, utcnow())
     except Exception as exc:
         print(f"admin: step failed ({type(exc).__name__}), continuing")
-        traceback.print_exc()
+        log_failure("admin", exc)
 
     # 12
     database.update_scraper_logs(row_id)
 
-    # 13
+    # 13  the dead-man's switch: tell the external monitor this run finished cleanly (off unless HEARTBEAT_URL is set).
+    #     No ping after a failed dispatch, so a run that could not send is noticed by the monitor too.
+    if not notify_failed:
+        heartbeat.ping()
+
+    # 14
     if notify_failed:
         sys.exit(1)
 

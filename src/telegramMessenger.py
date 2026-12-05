@@ -60,6 +60,7 @@ from telegram.error import (
 )
 
 from src import scheduling
+from src.safelog import safe_error
 from src.novel_links import title_for
 
 # --------------------------------------------------------------------------
@@ -492,7 +493,7 @@ async def _preflight(bot):
     except InvalidToken:
         raise
     except TelegramError as exc:
-        print(f"[telegram] preflight get_me failed, continuing anyway: {exc}")
+        print(f"[telegram] preflight get_me failed, continuing anyway: {safe_error(exc)}")
 
 
 async def _send_all_async(batches, delivery, rules, now, token):

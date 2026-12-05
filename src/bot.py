@@ -46,7 +46,7 @@ from urllib.parse import urlparse
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType, ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, RetryAfter
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -59,14 +59,17 @@ from telegram.ext import (
     filters,
 )
 
-from src import database, novel_links
+from src import admin, botadmin, database, novel_links, safelog
 from src.health import STATUS, start_health_server
 from src.ratelimiter import TokenBucketLimiter
 from src.telegramMessenger import get_token
 
 logger = logging.getLogger("scrollping.bot")
 
-MAX_SUBSCRIPTIONS = 50       # raised from 20 for the burn-in
+# The real limits live in the database (defaults plus per-user overrides). These two numbers are only
+# used in a message when the limits cannot be read.
+DEFAULT_SUBSCRIPTION_CAP = 50
+DEFAULT_UNSEEN_CAP = 10
 MAX_LIST_CHUNK = 3500        # /list text is split below Telegram's 4096-character message limit
 MAX_INPUT_LEN = 300          # longer text is rejected before any parsing
 MAX_BUTTON_LABEL_LEN = 60
@@ -119,6 +122,11 @@ MESSAGES = {
     "added": "Done! You are now following <b>{title}</b> ({site}). I will message you when a new chapter appears.",
     "already": "You are already following <b>{title}</b>.",
     "limit": "You can follow at most {limit} novels. Remove one with /remove first.",
+    "unseen_limit": (
+        "You are already following the most novels I have not seen on the site's updates yet "
+        "(limit: {limit}). Their links may be wrong, or they have not updated recently. "
+        "Remove one with /remove first."
+    ),
     "tier_question": (
         "This site has early access for paying members. Which are you?\n"
         "(This decides when you are alerted to early chapters; change it any time in /settings.)"
@@ -137,7 +145,8 @@ MESSAGES = {
     "pick_status": "Which novel do you want to change?",
     "choose_status": "New status for <b>{title}</b>:\n(only \"reading\" sends notifications)",
     "novel_menu": "<b>{title}</b>\n{site}\nStatus: {status}\n{chapter}",
-    "waiting_note": "I'll message you when I see a new chapter.",
+    "waiting_note": "Check that the link is right, or it may be on a break. I'll message you when I see a new chapter.",
+    "unseen_footer": "Novels marked \"not seen\" have not shown up on the site's updates yet: check the link, or they may be on a break.",
     "timing_menu": (
         "<b>Alert timing</b> for <b>{title}</b>\n"
         "Now: {current}\n\n"
@@ -166,6 +175,11 @@ MESSAGES = {
     "slow_down": "You are sending commands too fast. Please wait a few seconds.",
     "text_only": "I only understand text messages. Try /help.",
     "unknown_command": "I do not know that command. Try /help.",
+    "reg_closed": "ScrollPing is not accepting new users right now. Please check back later.",
+    "reg_full": "ScrollPing is full right now. Please try again later.",
+    "reg_invite": "ScrollPing is invite-only right now. Please open the invite link you were given.",
+    "reg_cooldown": "You deleted your account recently. Please try again a bit later.",
+    "reg_error": "I could not sign you up just now. Please try again in a moment.",
     "generic_error": "Something went wrong on my side. Please try again in a moment.",
 }
 
@@ -184,6 +198,34 @@ def load_rules(path=RULES_PATH):
 def esc(value):
     """Escape one value for Telegram's HTML mode. Text nodes only need & < > escaped."""
     return html.escape(str(value), quote=False)
+
+
+# The address people are told to write to about abuse and questions (SA-007).
+# PLACEHOLDER: replace it with the real address before the public launch. It is the only place the address is set.
+CONTACT_EMAIL = "contact@example.com"
+
+PRIVACY_NOTE = (
+    "<b>Your data</b>\n"
+    "I store your Telegram id, the novels you follow and your settings. I do not store your name, your messages "
+    "or your phone number.\n"
+    "/stop deletes everything. After you delete your account I keep your Telegram id for about a day, so you "
+    "cannot sign up again straight away. Ids that were banned for abuse are kept so they cannot come back.\n"
+    "Questions or abuse reports: {contact}"
+)
+
+
+def privacy_note():
+    return PRIVACY_NOTE.format(contact=esc(CONTACT_EMAIL))
+
+
+REGISTRATION_REFUSAL_TEXT = {
+    "banned": "reg_closed",
+    "closed": "reg_closed",
+    "full": "reg_full",
+    "invite_required": "reg_invite",
+    "cooldown": "reg_cooldown",
+    "error": "reg_error",
+}
 
 
 def fmt(key, **values):
@@ -223,33 +265,39 @@ def sites_inline(rules):
 
 
 def display_name(telegram_user):
-    name = telegram_user.username or telegram_user.first_name or str(telegram_user.id)
-    return name[:64]
+    """What is stored in users.username. That column cannot be empty, but the name is never shown in any message, so
+    no personal name is stored at all (SA-007): only a label made from the Telegram id, which is stored anyway."""
+    return f"tg{telegram_user.id}"
 
 
 def plural(count, word):
     return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
+NOT_SEEN_LABEL = "not seen on the site's updates yet"
+
+
+def is_unseen(latest_chap):
+    """True while the scraper has not seen the novel on the site: latest_chap is -1 (the database
+    default), or missing or unreadable."""
+    try:
+        return float(latest_chap) < 0
+    except (TypeError, ValueError):
+        return True
+
+
 def chapter_text(latest_chap):
     """latest_chap is -1 (the database default) until the scraper has seen the novel."""
-    try:
-        value = float(latest_chap)
-    except (TypeError, ValueError):
-        return "waiting for first update"
-    if value < 0:
-        return "waiting for first update"
-    return f"chapter {value:g}"
+    if is_unseen(latest_chap):
+        return NOT_SEEN_LABEL
+    return f"chapter {float(latest_chap):g}"
 
 
 def chapter_label(latest_chap):
-    """'Ch. 157', or 'waiting for first update' (never a bare -1)."""
-    try:
-        value = float(latest_chap)
-    except (TypeError, ValueError):
-        return "waiting for first update"
-    if value < 0:
-        return "waiting for first update"
+    """'Ch. 157', or NOT_SEEN_LABEL (never a bare -1)."""
+    if is_unseen(latest_chap):
+        return NOT_SEEN_LABEL
+    value = float(latest_chap)
     return f"Ch. {int(value)}" if value.is_integer() else f"Ch. {value:g}"
 
 
@@ -329,14 +377,17 @@ def site_view(group):
     header = fmt("site_header", site=group["name"], novels=plural(len(group["rows"]), "novel"))
     buttons = [[InlineKeyboardButton(button_label(row), callback_data=f"nov:{row['id']}")] for row in group["rows"]]
     buttons.append([InlineKeyboardButton("\u00ab Back", callback_data="hub")])
-    return header + "\n\n" + "\n".join(lines), InlineKeyboardMarkup(buttons)
+    text = header + "\n\n" + "\n".join(lines)
+    if any(is_unseen(row.get("latest_chap")) for row in group["rows"]):
+        text += "\n\n" + MESSAGES["unseen_footer"]
+    return text, InlineKeyboardMarkup(buttons)
 
 
 def novel_view(row, rules):
     """One novel's page: current status and chapter, and what you can do with it."""
     domain = row.get("web_domain_name")
     chapter = chapter_label(row.get("latest_chap"))
-    if chapter.startswith("waiting"):
+    if is_unseen(row.get("latest_chap")):
         chapter = chapter + ". " + MESSAGES["waiting_note"]
     text = fmt("novel_menu", title=title_of(row), site=site_name(rules, domain), status=row["reading_status"], chapter=chapter)
     buttons = [[InlineKeyboardButton("Change status", callback_data=f"st:{row['id']}")]]
@@ -408,6 +459,16 @@ class AddOutcome(NamedTuple):
     tier_labels: Optional[dict] = None
 
 
+def user_limits(user_id):
+    """(total_cap, unseen_cap) for this user, for the wording of a refusal. Falls back to the
+    defaults if they cannot be read; the refusal itself has already happened in the database."""
+    try:
+        return database.get_subscription_limits(user_id)
+    except Exception:
+        logger.warning("could not read the user's limits for a refusal message", exc_info=True)
+        return DEFAULT_SUBSCRIPTION_CAP, DEFAULT_UNSEEN_CAP
+
+
 def process_add(user_id, text, rules):
     """Handle a pasted link. done=False means the link was unusable and the bot should keep waiting
     so the user can send another one. After a successful follow on an early-access site where the
@@ -425,9 +486,12 @@ def process_add(user_id, text, rules):
         return AddOutcome(reply, False)
 
     slug, site_key = parsed["slug"], parsed["site_key"]
-    result = database.subscribe_user_to_novel(user_id, site_key, slug, MAX_SUBSCRIPTIONS)
-    if result == "limit_reached":
-        return AddOutcome(fmt("limit", limit=MAX_SUBSCRIPTIONS), True)
+    result = database.subscribe_user_to_novel(user_id, site_key, slug)
+    if result in ("limit_reached", "unseen_limit_reached"):
+        total_cap, unseen_cap = user_limits(user_id)
+        if result == "limit_reached":
+            return AddOutcome(fmt("limit", limit=total_cap), True)
+        return AddOutcome(fmt("unseen_limit", limit=unseen_cap), True)
 
     # The follow itself is done. Anything below only improves the wording, so a failure must not
     # turn a successful follow into an error message.
@@ -483,23 +547,38 @@ async def run_db(function, *args):
 
 
 async def rate_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Runs before every handler. Anything that is not a private chat with a real user,
-    or that exceeds the user's token bucket, never reaches a handler."""
+    """Runs before every handler. Anything that is not a private chat with a real user, that comes from a banned id,
+    that exceeds the sender's own token bucket, or that arrives while the whole bot is over its global limit,
+    never reaches a handler. Order matters: the cheap checks first, so a flood costs as little as possible."""
     user = update.effective_user
     chat = update.effective_chat
     if user is None or chat is None or chat.type != ChatType.PRIVATE:
         raise ApplicationHandlerStop
 
-    verdict = context.application.bot_data["limiter"].check(user.id)
-    if verdict == "allow":
-        return
+    bot_data = context.application.bot_data
 
-    if verdict == "warn":
-        if update.callback_query is not None:
-            await update.callback_query.answer(MESSAGES["slow_down"])
-        elif update.effective_message is not None:
-            await update.effective_message.reply_text(MESSAGES["slow_down"])
-    raise ApplicationHandlerStop
+    banned = bot_data.get("banned")
+    if banned is not None:
+        if banned.is_stale():
+            banned.apply(await run_db(database.fetch_banned_ids))
+        if banned.contains(user.id):
+            raise ApplicationHandlerStop             # silently: a banned person gets no reply and no tokens spent
+
+    verdict = bot_data["limiter"].check(user.id)
+    if verdict != "allow":
+        if verdict == "warn":
+            if update.callback_query is not None:
+                await update.callback_query.answer(MESSAGES["slow_down"])
+            elif update.effective_message is not None:
+                await update.effective_message.reply_text(MESSAGES["slow_down"])
+        raise ApplicationHandlerStop
+
+    # The whole bot handles one update at a time, so there is a ceiling on how much it can take. Past it, drop
+    # silently (a reply per sender would cost a Telegram call each). Admins skip this bucket.
+    global_limiter = bot_data.get("global_limiter")
+    if global_limiter is not None and user.id not in (bot_data.get("admin_ids") or ()):
+        if global_limiter.check("global") != "allow":
+            raise ApplicationHandlerStop
 
 
 async def require_user(update, context):
@@ -512,24 +591,29 @@ async def require_user(update, context):
 
 async def cmd_start(update, context):
     telegram_user = update.effective_user
-    user = await run_db(database.get_user, telegram_user.id)
     rules = context.application.bot_data["rules"]
+    # /start <code> is what an invite link sends; anything else is ignored
+    code = context.args[0].strip()[:64] if context.args else None
 
-    if user is None:
-        await run_db(database.create_user, telegram_user.id, display_name(telegram_user))
-        text = MESSAGES["welcome"].format(sites=sites_inline(rules))     # sites_inline already escapes
-    elif user.get("status") == "paused":
+    registration = await run_db(database.register_user, telegram_user.id, display_name(telegram_user), code or None)
+    status, user = registration.status, registration.user
+
+    if status == "created":
+        text = MESSAGES["welcome"].format(sites=sites_inline(rules)) + "\n\n" + privacy_note()   # sites_inline escapes
+    elif status == "exists" and user.get("status") == "paused":
         await run_db(database.set_user_status, user["id"], "active")
         text = MESSAGES["resumed"]
-    else:
+    elif status == "exists":
         rows = await run_db(database.list_subscriptions, user["id"])
         text = fmt("welcome_back", count=plural(len(rows), "novel"))
+    else:
+        text = MESSAGES[REGISTRATION_REFUSAL_TEXT.get(status, "reg_error")]
 
     await update.effective_message.reply_text(text)
 
 
 async def cmd_help(update, context):
-    text = MESSAGES["help"] + "\n\n" + sites_text(context.application.bot_data["rules"])
+    text = MESSAGES["help"] + "\n\n" + sites_text(context.application.bot_data["rules"]) + "\n\n" + privacy_note()
     await update.effective_message.reply_text(text)
 
 
@@ -547,9 +631,19 @@ async def cmd_add(update, context):
     await update.effective_message.reply_text(text)
 
 
+def forget_user_data(context, user_id):
+    """Drop PTB's remembered per-user dict once nothing is pending, so it does not pile up with every sender who
+    ever wrote to the bot (SA-016 f). The dict the current update already holds is untouched."""
+    drop = getattr(context.application, "drop_user_data", None)
+    if drop is not None:
+        drop(user_id)
+
+
 async def reply_to_link(update, context, user, text):
     outcome = await run_db(process_add, user["id"], text, context.application.bot_data["rules"])
     context.user_data["awaiting_link"] = not outcome.done
+    if outcome.done:
+        forget_user_data(context, update.effective_user.id)
     markup = tier_keyboard(outcome.tier_web_id, outcome.tier_labels) if outcome.tier_web_id else None
     await update.effective_message.reply_text(outcome.text, reply_markup=markup)
 
@@ -573,8 +667,18 @@ async def on_unknown_command(update, context):
     await update.effective_message.reply_text(MESSAGES["unknown_command"])
 
 
+async def cmd_admin(update, context):
+    """/admin: for the ids in ADMIN_TELEGRAM_USER_IDS only. Anyone else gets exactly the unknown-command answer,
+    so the command cannot be discovered. It is deliberately not in BOT_COMMANDS (the Telegram menu)."""
+    if not botadmin.is_admin(update, context):
+        await on_unknown_command(update, context)
+        return
+    await botadmin.handle_admin(update, context, run_db)
+
+
 async def cmd_cancel(update, context):
     was_waiting = context.user_data.pop("awaiting_link", False)
+    forget_user_data(context, update.effective_user.id)
     await update.effective_message.reply_text(MESSAGES["cancelled"] if was_waiting else MESSAGES["nothing_to_cancel"])
 
 
@@ -848,6 +952,13 @@ async def handle_stop_action(query, user, action):
 
 
 async def on_error(update, context):
+    # Routine network trouble (long-polling read errors, timeouts, flood control) is retried by the library itself.
+    # Log one WARNING line with the class only, so real errors are not buried under tracebacks (SA-027), and do not try
+    # to answer the user: the same network would most likely fail again. BadRequest is a NetworkError subclass in
+    # python-telegram-bot but it is a real API error ("chat not found"), so it stays an ERROR with its traceback.
+    if isinstance(context.error, (NetworkError, RetryAfter)) and not isinstance(context.error, BadRequest):
+        logger.warning("transient Telegram problem: %s", type(context.error).__name__)
+        return
     logger.error("unhandled error while handling an update", exc_info=context.error)
     if isinstance(update, Update) and update.effective_message is not None:
         try:
@@ -862,10 +973,19 @@ async def post_init(application):
         await application.bot.set_my_commands([BotCommand(name, description) for name, description in BOT_COMMANDS])
     except Exception:
         logger.warning("could not publish the command menu; continuing without it", exc_info=True)
+    # the backlog alarm: tells the admins when the update queue gets deep. A nicety too: never blocks start-up
+    if hasattr(application, "update_queue") and hasattr(application, "bot_data"):
+        try:
+            application.bot_data["backlog_task"] = asyncio.create_task(botadmin.backlog_watch(application))
+        except Exception:
+            logger.warning("could not start the backlog alarm; continuing without it", exc_info=True)
     STATUS.set_running(True)
 
 
 async def post_shutdown(application):
+    task = getattr(application, "bot_data", {}).get("backlog_task")
+    if task is not None:
+        task.cancel()
     STATUS.set_running(False)
 
 
@@ -879,7 +999,13 @@ def build_application(token, rules):
         .build()
     )
     application.bot_data["rules"] = rules
-    application.bot_data["limiter"] = TokenBucketLimiter(capacity=5, refill_per_second=0.5, warn_cooldown=10)
+    admin_ids = frozenset(admin.get_admin_chat_ids())
+    application.bot_data["limiter"] = TokenBucketLimiter(capacity=5, refill_per_second=0.5, warn_cooldown=10,
+                                                         protected=admin_ids)
+    application.bot_data["global_limiter"] = TokenBucketLimiter(
+        capacity=botadmin.GLOBAL_BURST, refill_per_second=botadmin.GLOBAL_REFILL_PER_SECOND, warn_cooldown=60)
+    application.bot_data["banned"] = botadmin.BannedCache()
+    application.bot_data["admin_ids"] = admin_ids
 
     application.add_handler(TypeHandler(Update, rate_gate), group=-1)
 
@@ -892,6 +1018,7 @@ def build_application(token, rules):
     application.add_handler(CommandHandler("status", cmd_status))
     application.add_handler(CommandHandler("stop", cmd_stop))
     application.add_handler(CommandHandler("cancel", cmd_cancel))
+    application.add_handler(CommandHandler("admin", cmd_admin))            # not in BOT_COMMANDS on purpose
     application.add_handler(CallbackQueryHandler(on_callback))
 
     application.add_handler(MessageHandler(filters.COMMAND, on_unknown_command))
@@ -909,6 +1036,9 @@ def configure_logging():
     # never lands in a terminal, a log file or a pasted screenshot.
     for noisy in ("httpx", "httpcore"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    # Belt and braces (SA-019): even if some library puts a token, key, URL or id into a message or a traceback,
+    # it is masked before it reaches a log handler.
+    safelog.install_redaction()
 
 
 def health_port_from_env():

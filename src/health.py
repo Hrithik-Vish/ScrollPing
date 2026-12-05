@@ -36,6 +36,7 @@ def make_handler(status):
     class HealthHandler(BaseHTTPRequestHandler):
         server_version = "ScrollPingHealth"
         sys_version = ""
+        timeout = 10        # seconds a connection may sit idle: a slow or silent client cannot hold a thread (SA-016 d)
 
         def _respond(self, send_body):
             path = self.path.split("?", 1)[0]

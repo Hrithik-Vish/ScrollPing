@@ -35,9 +35,9 @@ Full SQL, the SQL functions, RLS and cleanup jobs: [[schema]].
 
 ### Reading
 - **`fetch_websites()`**: 3 attempts, `[{"id", "web_domain_name"}, ...]`; `[]` for empty or failed.
-- **`fetch_novels(site_id)`**: 2 attempts, `select *` for one site (so it includes `display_title`); `[]` for empty or failed.
+- **`fetch_novels(site_id)`**: every tracked novel of one site (`select *`, so it includes `display_title`), read **page by page** (see *Paged reads* below), 2 attempts per page. Returns the list, `[]` when nothing is tracked, and **`None` when the read failed**: `main.py` marks the site `degraded` on `None`, because comparing against a list that could not be read would silently skip every novel on the site.
 - **`fetch_subscribers_with_preferences(novel_id_list, web_id_by_novel=None)`** → `SubscriberFetch(recipients, tiers, failed_novel_ids)` (a `NamedTuple`; unpacks as three values and has an `.ok` property).
-  - `recipients`: `[{"novel_id", "user_id", "alert_timing", "telegram_user_id"}]` for **active** users whose status for the novel is `reading`. The query is `user_subscriptions` with an inner join to `users` and the filters `reading_status = reading`, `users.status = active`.
+  - `recipients`: `[{"novel_id", "user_id", "alert_timing", "telegram_user_id"}]` for **active** users whose status for the novel is `reading`. The query is `user_subscriptions` with an inner join to `users` and the filters `reading_status = reading`, `users.status = active`, read page by page for each chunk of 100 novels. If any page still fails after its 5 attempts, the whole chunk goes into `failed_novel_ids` and none of its partial rows are used. Site tiers are read the same way.
   - `tiers`: `{(user_id, web_id): "standard" | "member"}`; a missing key means standard.
   - `failed_novel_ids`: novels whose recipients could not be read reliably. **The caller must not advance those novels,** so the chapter is detected again next run. Without this, a database failure would look the same as "nobody reads this novel", the novel would be advanced, and the alert would be gone for good. A failed tier lookup does the same for that user's novels, because an early-access alert scheduled with the wrong tier could never be corrected later.
 
@@ -46,7 +46,9 @@ Full SQL, the SQL functions, RLS and cleanup jobs: [[schema]].
 - **`sync_novel_titles(updates)`**: `sync_novel_titles` RPC for `[{"id", "display_title"}]`. Never touches `updated_at` (D4: a title sync must not keep a dead novel alive). Fail-soft; returns the ids actually changed.
 
 ### The delivery queue
-- **`insert_queue_records(records)`**: upsert in batches of 500 with `on_conflict="user_id,novel_id,chapter"` and `ignore_duplicates=True`, so re-inserting a chapter is a no-op. Every record is normalised to the same keys (a PostgREST batch needs that). Returns `{"attempted", "inserted", "failed", "failed_novel_ids"}`: the last two describe batches that could not be written, so the caller leaves those novels un-advanced.
+- **`insert_queue_records(records)`**: upsert in batches of 500 with `on_conflict="user_id,novel_id,chapter"` and `ignore_duplicates=True`, so re-inserting a chapter is a no-op. Every record is normalised to the same keys (a PostgREST batch needs that). Returns `{"attempted", "inserted", "failed", "failed_novel_ids"}`: the last two describe rows that could not be written, so the caller leaves those novels un-advanced.
+  - A record whose chapter number the database cannot hold (not finite, negative, above 99,999) is **never sent**: it counts as failed and its novel is held back. A record missing a required field still raises `ValueError` (a caller bug, not bad data).
+  - **Bad-row isolation.** When a batch fails all 3 attempts, it is split in half and each half is written on its own, recursively, so one bad row costs roughly two calls per level of splitting (about 20 for a batch of 500) and only that row's novel is held back. A budget of 40 extra calls per `insert_queue_records` call, and a stop after 12 failures in a row, keep a real outage from turning into a request storm: whatever was not written is reported as failed and retried on the next run.
 - **`maintain_queue()`** → `{"ok", "recovered", "cancelled", "expired"}`: `maintain_notification_queue` RPC.
 - **`claim_due(limit=500)`**: `claim_due_notifications` RPC, which atomically takes due rows (`FOR UPDATE SKIP LOCKED`), marks them `sending` and returns them joined with the user's Telegram id, the novel's name and title, and the site. Fail-soft: `[]` on error.
 - **`ack_sent(ids)`**, **`release(ids, error_text)`**, **`mark_dead(ids, error_text)`**: the acknowledgements, chunked, each returning how many rows changed. A failed acknowledgement leaves rows `sending`, and maintenance recovers them (at-least-once delivery, accepted). Error text is whitespace-collapsed and cut to 500 characters.
@@ -71,14 +73,15 @@ Unlike the scraper functions above, these **do not retry and do not hide failure
 - **`set_user_status(user_id, status)`**: `active` / `paused` (anything else raises `ValueError` without a query).
 - **`delete_user_account(user_id)`**: deletes the auth user; `auth.users → users → user_subscriptions` (and `user_site_tiers`, `pending_notifications`) cascade.
 - **`get_or_create_website(web_domain_name)`** → id. The key comes from `site_parse_rules.json` (trusted config, never user input).
-- **`subscribe_user_to_novel(user_id, web_domain_name, slug, max_subscriptions)`** → `"added"`, `"already_subscribed"` or `"limit_reached"`. Order: count the user's subscriptions → get/create the website → look the novel up (without creating it) → already subscribed? → at the cap? → create the novel → insert the subscription. Checking the cap before creating anything means a refused add leaves no orphan novel. New novels are inserted **without `latest_chap`** (sending `None` would write a real null and skip the `-1` default) and with `updated_at = now()`, so the 97-day cleanup can eventually remove a slug that never turns out to be real. Unique violations (races) are treated as success.
+- **`subscribe_user_to_novel(user_id, web_domain_name, slug)`** → `"added"`, `"already_subscribed"`, `"limit_reached"` or `"unseen_limit_reached"`. It gets or creates the website, then makes **one** call to the database function `subscribe_to_novel`, which does the whole action in one transaction: already following? → the user's total limit → (for a novel that does not exist yet or has not been seen on its site) the never-seen limit → create the novel → link the user. New novels are inserted **without `latest_chap`** (sending `None` would write a real null and skip the `-1` default) and with `updated_at = now()`. Checking the limits before creating anything means a refused add leaves no orphan novel. A trigger on `user_subscriptions` applies the same limits to any other insert; if it ever refuses (two paths racing), its messages `subscription_limit_reached` and `unseen_limit_reached` are matched exactly and mapped to the same two codes. Any other database error propagates, and an answer that is none of the four codes raises `RuntimeError` instead of being returned. The function no longer takes a limit: the limits live in the database (see [[schema]]).
+- **`get_subscription_limits(user_id)`** → `(total_cap, unseen_cap)` for this user: their override in `user_caps` if there is one, else the defaults in `app_state`. It never raises. If the limits cannot be read or the answer is malformed it returns the built-in defaults (50 and 10), so a refusal message can still be written.
 - **`list_subscriptions(user_id)`** → flat rows `{id, reading_status, alert_timing, novel_name, display_title, latest_chap, web_id, web_domain_name}`, sorted by name; the source of every `/list` page.
 - **`remove_subscription(user_id, subscription_id)`**, **`set_subscription_status(...)`**, **`set_alert_timing(user_id, subscription_id, timing)`** (`early`, `when_free` or `None`; unknown values raise `ValueError`) → bool. All filter on the subscription id **and** the user id: the secret key bypasses RLS, so that filter is the only thing stopping one user from touching another's row.
 - **`get_novel_summary(web_domain_name, slug)`** → `{id, web_id, novel_name, display_title}` or `None`; words the `/add` confirmation.
 - **`get_website_domain(web_id)`** → the domain or `None`; lets a callback prove an id is a real site.
 - **`get_user_tier(user_id, web_id)`** → tier or `None` (never chosen); **`list_user_tiers(user_id)`** → `{web_id: tier}`; **`set_user_tier(user_id, web_id, tier)`** upserts on `(user_id, web_id)`; unknown tiers raise `ValueError`.
 
-Known limitation: the 50-novel cap is checked in code, not by a database trigger, so two simultaneous adds could slip past it. The bot handles one update at a time, so this only matters if it is ever scaled out.
+The follow limits are enforced by the database, not by the bot: `subscribe_to_novel` takes a per-user lock and a trigger on `user_subscriptions` repeats the check for every insert path, so two simultaneous adds cannot both pass (see [[schema]]).
 
 ## Key learnings & principles
 - **Per-item vs. bulk isolation:** `update_novels_table` falls back to one row at a time because a single bad value must not block the rest; the recipient read reports *which novels* it could not read instead of pretending.
@@ -88,3 +91,21 @@ Known limitation: the 50-novel cap is checked in code, not by a database trigger
 
 ## Related notes
 [[main]] · [[schema]] · [[bot]] · [[telegramMessenger]] · [[admin]] · [[pytest]]
+
+## Paged reads (novels, recipients, tiers)
+The API returns at most 1,000 rows per request (Supabase *Max rows*), and a plain select would silently stop there, so a site with more than 1,000 tracked novels would have had its extra novels ignored with no error. These reads now use **keyset paging**: `order by id`, `limit 500`, and each next page asks for `id > last id of the previous page`. (Offsets would skip or repeat rows when rows are added or removed during a run.)
+
+- A page shorter than 500 rows is the last page. This relies on *Max rows* staying **at least 500** (the default is 1,000). Do not lower it below that.
+- **All or nothing.** If a page still fails after its retries, or a read passes the guard of 400 pages (200,000 rows), the read raises inside `database.py` and the caller gets no rows (`None` for `fetch_novels`; the chunk's novels held back for recipients). A half-read list would be the same silent truncation.
+- Tests: `tests/test_paged_reads.py`.
+
+## Registration, bans and the sending switch (migration 005)
+The rules live in the database ([[schema]]); these functions are the thin layer the bot, `/admin` and the scraper call.
+- **`registration_check(telegram_user_id, code=None)`**: `"allowed"` or one of `banned`, `cooldown`, `closed`, `invite_required`, `full`; `None` when it could not be read (nobody is registered then).
+- **`register_user(telegram_user_id, username, code=None)`**: returns `Registration(status, user)` with status `exists`, `created`, `error` or a refusal. A refused person creates no auth user. If a race gets past the check, the trigger's message (`registration_full` and friends) is mapped to the same refusal; any other error still raises.
+- **`sending_paused_state()`**: `True` paused, `False` on, `None` unreadable. Anything stored except `false` counts as paused (a typo cannot switch the safety off); a missing row means on. `dispatch_queue` sends only on `False`.
+- **`get_user_counts()`, `fetch_banned_ids()`** (paged on `telegram_user_id`), **`list_banned()`, `ban_user()`** (ban list first, then delete the account; `ok` with `removed` false means the account still needs `/admin remove`), **`unban_user()`, `forgive_user()`, `remove_user()`, `user_overview()`**: all fail soft with `None`/an error value and print only the error class.
+- **`last_scrape_age_minutes()`**: whole minutes since the newest `last_ok_at` or `last_failed_at` over all sites in `site_health`; `None` when nothing was ever checked or it could not be read. Shown by `/admin status`.
+- **Known limit:** `list_subscriptions` is not paged. A user can only reach the 1,000-row API limit with the owner's raised follow limit.
+
+- **`novel_counts_by_site()`**: `[{"web_domain_name", "count"}]`, one exact-count query per site, for the digest's ceiling warning. A site that cannot be counted is left out (never guessed); `None` when the site list cannot be read. Counts only.

@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 venv/
 __pycache__/
 .pytest_cache/
@@ -10,7 +12,6 @@ docker-output/
 docs/.obsidian/
 for_claude.txt
 throwaway_script.py
-setup/
+docs/Hidden/
 burnin.env
-.env.test
-Hidden/
+setup/

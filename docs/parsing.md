@@ -41,8 +41,11 @@ Asura renders its latest updates from an `<astro-island>` element whose `props` 
 ### mgeko (`html_li_block`)
 Per `li.novel-item` block: slug from the novel link (`a.list-body`), chapter text from `h5.chapter-title` (`Chapter 26-3-eng-li` → `26-3` → `26.3`), title from `h4.novel-title` (`title_selector`). Blocks without a chapter row (other sections of the page) contribute titles but no items. Edge case accepted for V1: `26-10` becomes `26.1`.
 
+## Chapter number validation (`valid_chapter`, `MAX_CHAPTER = 99999`)
+The chapter columns are `numeric(7,2)`, so the database cannot hold a number above 99,999.99. Every parser (link sites, mgeko list blocks, the asura island) passes the chapter through `valid_chapter`: it must be a real, finite number from 0 to 99,999 (booleans, NaN, infinity, `1e999`, negatives and anything bigger are rejected). An item that fails is **dropped and counted**, never stored or queued, and `diagnostics.invalid_chapters` holds the count (the key only appears when it is above zero). The site then shows as `degraded` (`N chapter number(s) out of range`), unless nothing else was found, in which case it is `failed`. For the asura island these entries are counted apart from "unusable" entries, so a few hostile values cannot make a healthy island look malformed. Text with no number at all (mgeko `Prologue`) is unchanged: a `None` chapter the compile step skips.
+
 ## `classify_site(diagnostics, fetched_ok, exception)` → `"ok" | "degraded" | "failed"`
-`failed`: an exception, a failed fetch, no diagnostics, or zero items. `degraded`: items found but zero titles, or `lock == "missing"`. Otherwise `ok`. (`skipped` is decided by the caller before any fetch and never recorded in site health.)
+`failed`: an exception, a failed fetch, no diagnostics, or zero items. `degraded`: items found but zero titles, or `lock == "missing"`, or `invalid_chapters > 0`. Otherwise `ok`. (`skipped` is decided by the caller before any fetch and never recorded in site health.)
 
 ## `validate_rules(rules)` → list of problem strings (empty = fine)
 Checked at the start of every run (problems are printed, not fatal) and by a test against the real file: mode known; `display_name`; `base_url` an http(s) URL; every regex compiles and `chapter_regex` has a capture group; `novel_link_patterns` have a named group `slug`; every CSS selector compiles (with `soupsieve`); a title source exists (`title_selector`, `title_field` or `lock_detection.fields.title`); `lock_detection` and `lock_badge` are not both set; `lock_detection` needs `type`, `list_key`, the `chapter` and `is_locked` fields, a public URL or slug field, and `tier_labels` for `standard` and `member`; `lock_badge` needs `locked_class` and `marker_selector`; li-block sites need their selectors and a template with `{slug}` and `{chapter}`. MangaDex (`json`) is accepted as a placeholder.
@@ -86,3 +89,7 @@ One entry per site, keyed by the **exact** `websites.web_domain_name` string (co
 
 ## Related notes
 [[main]] · [[novel_links]] · [[fetching]] · [[scheduling]] · [[pytest]]
+
+## Slugs and links are checked, not trusted
+- **Slug characters.** After percent-decoding, a slug with any whitespace or control character inside is refused (`novel_links.has_unsafe_chars`: newline, tab, NUL, NBSP, U+2028...). The slug regexes end in `\Z`, not `$`, because `$` also matches before a final newline. The page side trims whitespace at the edges as before but refuses a slug with one inside.
+- **Same-site chapter links.** An asura chapter URL built from page data must pass `parsing.same_site_url`: plain http(s), the site's own host (`www.` ignored), no user info (`user@host`), no backslashes, no whitespace or control characters, no port except 80, 443 or the site's own. Otherwise the entry is dropped and counted in `diagnostics.offsite_urls` (only present when above zero), the site shows `degraded` (`N chapter link(s) pointing off-site`), or `failed` if nothing else was found. Such entries are counted apart from unusable ones, so a few of them cannot make a healthy island look malformed. `fetching` uses the same check for redirects.

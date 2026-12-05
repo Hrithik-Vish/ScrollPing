@@ -10,6 +10,7 @@ from telegram.error import BadRequest
 from telegram.ext import ApplicationHandlerStop
 
 from src import bot
+from src.database import Registration
 from src.ratelimiter import TokenBucketLimiter
 
 RULES = bot.load_rules()
@@ -87,6 +88,9 @@ class FakeDB:
         self.user = dict(USER)
         self.subscriptions = []
         self.add_result = "added"
+        self.limits = (50, 10)                            # (total cap, never-seen cap) for the user
+        self.limits_error = None
+        self.registration_answer = None                    # script a refusal: "full", "closed", "banned" ...
         self.calls = []
         self.fail_with = None
         self.summary = {"id": "novel-1", "web_id": WEB_HIVE, "novel_name": "some-novel", "display_title": None}
@@ -109,6 +113,16 @@ class FakeDB:
         self.user = {"id": "new-user", "username": username, "telegram_user_id": telegram_id, "status": "active"}
         return self.user
 
+    def register_user(self, telegram_id, username, code=None):
+        """Mirrors database.register_user: an existing user is returned, a refusal can be scripted, else created."""
+        self._record("register_user", telegram_id, username, code)
+        existing = self.get_user(telegram_id)
+        if existing:
+            return Registration("exists", existing)
+        if self.registration_answer is not None:
+            return Registration(self.registration_answer, None)
+        return Registration("created", self.create_user(telegram_id, username))
+
     def set_user_status(self, user_id, status):
         self._record("set_user_status", user_id, status)
         return True
@@ -117,9 +131,15 @@ class FakeDB:
         self._record("delete_user_account", user_id)
         return True
 
-    def subscribe_user_to_novel(self, user_id, site_key, slug, limit):
-        self._record("subscribe", user_id, site_key, slug, limit)
+    def subscribe_user_to_novel(self, user_id, site_key, slug):
+        self._record("subscribe", user_id, site_key, slug)
         return self.add_result
+
+    def get_subscription_limits(self, user_id):
+        self._record("get_subscription_limits", user_id)
+        if self.limits_error:
+            raise self.limits_error
+        return self.limits
 
     def list_subscriptions(self, user_id):
         self._record("list_subscriptions", user_id)
@@ -196,10 +216,10 @@ def keyboard_data(markup):
 @pytest.mark.parametrize(
     "value, expected",
     [
-        (-1, "waiting for first update"),
-        (-1.0, "waiting for first update"),
-        (None, "waiting for first update"),
-        ("junk", "waiting for first update"),
+        (-1, bot.NOT_SEEN_LABEL),
+        (-1.0, bot.NOT_SEEN_LABEL),
+        (None, bot.NOT_SEEN_LABEL),
+        ("junk", bot.NOT_SEEN_LABEL),
         (0, "chapter 0"),
         (157, "chapter 157"),
         (157.0, "chapter 157"),
@@ -225,11 +245,13 @@ def test_button_label_shows_the_title_not_the_slug():
     assert bot.button_label(sub(name="killer-pietro")) == "Killer Pietro"
 
 
-def test_display_name_prefers_username_then_first_name_then_id():
-    assert bot.display_name(SimpleNamespace(username="u", first_name="F", id=1)) == "u"
-    assert bot.display_name(SimpleNamespace(username=None, first_name="F", id=1)) == "F"
-    assert bot.display_name(SimpleNamespace(username=None, first_name=None, id=1)) == "1"
-    assert len(bot.display_name(SimpleNamespace(username="u" * 200, first_name="F", id=1))) == 64
+def test_display_name_never_stores_a_personal_name():
+    # SA-007: the stored label is made from the Telegram id only. The username and first name are never used.
+    assert bot.display_name(SimpleNamespace(username="u", first_name="F", id=1)) == "tg1"
+    assert bot.display_name(SimpleNamespace(username=None, first_name="F", id=1)) == "tg1"
+    assert bot.display_name(SimpleNamespace(username=None, first_name=None, id=12345)) == "tg12345"
+    stored = bot.display_name(SimpleNamespace(username="u" * 200, first_name="Hrithik Sharma", id=7))
+    assert stored == "tg7" and "u" not in stored and "Hrithik" not in stored
 
 
 def test_sites_text_lists_only_addable_sites():
@@ -256,7 +278,8 @@ def test_every_callback_data_fits_telegrams_64_byte_limit():
 
 
 def test_message_templates_format_without_missing_keys():
-    for key in ("added", "already", "novel_menu", "choose_status", "status_changed", "confirm_remove", "removed", "limit"):
+    for key in ("added", "already", "novel_menu", "choose_status", "status_changed", "confirm_remove", "removed", "limit",
+                "unseen_limit", "waiting_note", "unseen_footer"):
         bot.MESSAGES[key].format(title="t", site="s", slug="s", status="reading", limit=20, chapter="c")
 
 
@@ -265,7 +288,8 @@ def test_message_templates_format_without_missing_keys():
 def test_process_add_success(db):
     outcome = bot.process_add("user-1", "https://hivetoons.org/series/some-novel/chapter-3", RULES)
     assert outcome.done is True and "Some Novel" in outcome.text and "Hive Toons" in outcome.text
-    assert db.calls[0] == ("subscribe", ("user-1", "https://hivetoons.org/", "some-novel", bot.MAX_SUBSCRIPTIONS))
+    assert db.calls[0] == ("subscribe", ("user-1", "https://hivetoons.org/", "some-novel"))   # no limit is passed
+    assert "get_subscription_limits" not in db.names()      # the limits are only read to word a refusal
     assert outcome.tier_web_id is None                      # hivetoons has no early access: no tier question
 
 
@@ -275,11 +299,42 @@ def test_process_add_already_following(db):
     assert outcome.done is True and "already following" in outcome.text and outcome.tier_web_id is None
 
 
-def test_process_add_limit_reached(db):
+def test_process_add_limit_reached_names_the_users_own_limit(db):
     db.add_result = "limit_reached"
+    db.limits = (40, 7)
     outcome = bot.process_add("user-1", "https://hivetoons.org/series/some-novel", RULES)
-    assert outcome.done is True and str(bot.MAX_SUBSCRIPTIONS) in outcome.text
+    assert outcome.done is True and "40" in outcome.text
+    assert ("get_subscription_limits", ("user-1",)) in db.calls
     assert "get_novel_summary" not in db.names()            # nothing was followed, nothing to look up
+
+
+def test_process_add_unseen_limit_reached_uses_the_unseen_message_and_number(db):
+    db.add_result = "unseen_limit_reached"
+    db.limits = (40, 7)
+    outcome = bot.process_add("user-1", "https://hivetoons.org/series/some-novel", RULES)
+    assert outcome.done is True and outcome.tier_web_id is None
+    assert outcome.text == bot.fmt("unseen_limit", limit=7)
+    assert "7" in outcome.text and "40" not in outcome.text
+    assert "get_novel_summary" not in db.names()
+
+
+@pytest.mark.parametrize("result, expected_default", [
+    ("limit_reached", bot.DEFAULT_SUBSCRIPTION_CAP), ("unseen_limit_reached", bot.DEFAULT_UNSEEN_CAP),
+])
+def test_a_refusal_still_gets_a_message_when_the_limits_cannot_be_read(db, result, expected_default):
+    db.add_result = result
+    db.limits_error = RuntimeError("database down")
+    outcome = bot.process_add("user-1", "https://hivetoons.org/series/some-novel", RULES)
+    assert outcome.done is True and str(expected_default) in outcome.text
+
+
+@pytest.mark.parametrize("key", ["limit", "unseen_limit"])
+def test_refusal_messages_are_complete_html_safe_and_short(key):
+    for number in (0, 1, 10, 50, 1000):
+        text = bot.fmt(key, limit=number)
+        assert str(number) in text and "{" not in text and "}" not in text
+        assert "<" not in text and "&" not in text          # nothing for the HTML parse mode to trip on
+        assert 0 < len(text) < 600
 
 
 @pytest.mark.parametrize(
@@ -313,7 +368,7 @@ def test_start_registers_a_new_user_and_shows_sites(db):
 
     run(bot.cmd_start(update, context))
 
-    assert ("create_user", (7, "hrithik")) in db.calls
+    assert ("create_user", (7, "tg7")) in db.calls
     text = update.effective_message.replies[0][0]
     assert "Welcome to ScrollPing" in text and "mgeko" in text and "Asura Scans" in text and "/add" in text
 
@@ -674,7 +729,7 @@ def test_application_wires_the_gate_first_and_all_commands():
     commands = set()
     for handler in application.handlers[0]:
         commands |= set(getattr(handler, "commands", []))
-    assert commands == {"start", "help", "add", "list", "settings", "remove", "status", "stop", "cancel"}
+    assert commands == {"start", "help", "add", "list", "settings", "remove", "status", "stop", "cancel", "admin"}
     assert isinstance(application.bot_data["limiter"], TokenBucketLimiter)
     assert application.bot_data["rules"] is RULES
 
@@ -842,16 +897,17 @@ def test_main_refuses_to_start_with_a_bad_health_port(monkeypatch):
 
 # ------------------------------------------------------------------ the 50-novel cap and long /list output
 
-def test_the_cap_is_fifty_and_reaches_the_database_call(db):
-    assert bot.MAX_SUBSCRIPTIONS == 50
-    bot.process_add("user-1", "https://hivetoons.org/series/some-novel", RULES)
-    assert db.calls[0][1][-1] == 50
+def test_the_fallback_limits_are_the_documented_defaults():
+    assert bot.DEFAULT_SUBSCRIPTION_CAP == 50 and bot.DEFAULT_UNSEEN_CAP == 10
+    assert not hasattr(bot, "MAX_SUBSCRIPTIONS")            # the limit is no longer fixed in the bot
 
 
-def test_limit_message_names_the_current_cap(db):
+def test_the_limit_message_follows_the_users_own_cap(db):
     db.add_result = "limit_reached"
-    outcome = bot.process_add("user-1", "https://hivetoons.org/series/some-novel", RULES)
-    assert "50" in outcome.text and outcome.done is True
+    for cap in (50, 30, 1000):
+        db.limits = (cap, 10)
+        outcome = bot.process_add("user-1", "https://hivetoons.org/series/some-novel", RULES)
+        assert str(cap) in outcome.text and outcome.done is True
 
 
 def test_split_text_keeps_short_text_whole():
@@ -980,7 +1036,7 @@ def test_hostile_values_are_escaped_in_the_add_confirmation(db):
 
 @pytest.mark.parametrize(
     "value, expected",
-    [(-1, "waiting for first update"), (None, "waiting for first update"), ("junk", "waiting for first update"),
+    [(-1, bot.NOT_SEEN_LABEL), (None, bot.NOT_SEEN_LABEL), ("junk", bot.NOT_SEEN_LABEL),
      (0, "Ch. 0"), (157, "Ch. 157"), (157.0, "Ch. 157"), (26.3, "Ch. 26.3"), (Decimal("12.50"), "Ch. 12.5"),
      (1000000, "Ch. 1000000")],
 )
@@ -1049,7 +1105,7 @@ def test_site_page_lists_title_chapter_and_a_status_tag_only_when_not_reading():
     rows = [sub(UUID1, name="alpha", chap=-1, status="left"), sub(UUID2, name="beta", chap=5.0, display_title="Beta Prime")]
     text, markup = bot.site_view(bot.group_by_site(rows, RULES)[0])
     assert "<b>Hive Toons</b>" in text and "2 novels" in text
-    assert "\u2022 Alpha \u2014 waiting for first update (left)" in text
+    assert f"\u2022 Alpha \u2014 {bot.NOT_SEEN_LABEL} (left)" in text
     assert "\u2022 Beta Prime \u2014 Ch. 5\n" in text + "\n" and "(reading)" not in text
     assert [b.callback_data for b in all_buttons(markup)] == [f"nov:{UUID1}", f"nov:{UUID2}", "hub"]
     assert [b.text for b in all_buttons(markup)] == ["Alpha", "Beta Prime", "\u00ab Back"]
@@ -1110,10 +1166,39 @@ def test_novel_page_for_a_normal_site_has_no_alert_timing(db):
     assert not any(d.startswith("tim:") for d in keyboard_data(press(db, f"nov:{UUID1}").edits[0][1]))
 
 
+@pytest.mark.parametrize("value, expected", [
+    (-1, True), (-1.0, True), (None, True), ("junk", True), ("", True), (-0.5, True),
+    (0, False), (1, False), (157, False), (26.3, False), (Decimal("12.50"), False),
+])
+def test_is_unseen(value, expected):
+    assert bot.is_unseen(value) is expected
+
+
+def test_the_not_seen_wording_never_shows_the_raw_marker_value():
+    for value in (-1, -1.0, None, "junk"):
+        label = bot.chapter_label(value)
+        assert label == bot.NOT_SEEN_LABEL and "-1" not in label and label.strip()
+
+
+def test_site_page_explains_not_seen_novels_once_and_only_when_there_are_some():
+    some = [sub(UUID1, name="alpha", chap=-1), sub(UUID2, name="beta", chap=5.0)]
+    text, _ = bot.site_view(bot.group_by_site(some, RULES)[0])
+    assert text.count(bot.MESSAGES["unseen_footer"]) == 1 and text.endswith(bot.MESSAGES["unseen_footer"])
+    all_seen = [sub(UUID1, name="alpha", chap=3.0), sub(UUID2, name="beta", chap=5.0)]
+    text, _ = bot.site_view(bot.group_by_site(all_seen, RULES)[0])
+    assert bot.MESSAGES["unseen_footer"] not in text and bot.NOT_SEEN_LABEL not in text
+
+
+def test_novel_page_for_a_seen_novel_has_no_wait_note(db):
+    db.subscriptions = [sub(UUID1, chap=12)]
+    text = press(db, f"nov:{UUID1}").edits[0][0]
+    assert bot.MESSAGES["waiting_note"] not in text and bot.NOT_SEEN_LABEL not in text
+
+
 def test_novel_page_for_a_novel_not_scraped_yet_explains_the_wait(db):
     db.subscriptions = [sub(UUID1, chap=-1)]
     text = press(db, f"nov:{UUID1}").edits[0][0]
-    assert "waiting for first update" in text and bot.MESSAGES["waiting_note"] in text
+    assert bot.NOT_SEEN_LABEL in text and bot.MESSAGES["waiting_note"] in text
 
 
 def test_the_old_m_buttons_in_earlier_messages_still_work(db):

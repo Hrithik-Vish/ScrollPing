@@ -1,0 +1,28 @@
+name: runner-capture-test
+run-name: "runner-capture-test (${{ github.event_name }})"
+
+# LEFTOVER (SA-012): a one-off experiment. Delete this file and scripts/runner_capture_check.py (git rm).
+# Until then it is as locked down as the other workflows: read-only token, pinned actions, pinned package,
+# no secrets, and NO artifact upload (the captured HTML of five public sites stays on the runner).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests==2.34.2
+
+      - name: Run capture and sanity verification
+        run: python scripts/runner_capture_check.py

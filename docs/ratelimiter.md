@@ -6,7 +6,7 @@
 Stops one person from flooding [[bot]]. A bot is public: anyone who finds it can send it messages as fast as they like, and each message can cost a database query.
 
 ## How it works
-`TokenBucketLimiter(capacity=5, refill_per_second=0.5, warn_cooldown=10, clock=time.monotonic, max_tracked=10000)`. Each user has a bucket holding up to `capacity` tokens that refills continuously; every message costs one token.
+`TokenBucketLimiter(capacity=5, refill_per_second=0.5, warn_cooldown=10, clock=time.monotonic, max_tracked=20000, purge_interval=30.0, protected=())`. Each user has a bucket holding up to `capacity` tokens that refills continuously; every message costs one token.
 
 `check(key)` returns one of:
 - `"allow"`: spend a token, handle the message;
@@ -19,7 +19,8 @@ With the bot's settings (5, 0.5/s) a burst of 5 commands is fine, then roughly o
 
 ## Details
 - **Injectable clock**, so tests advance time instead of sleeping.
-- **Memory is bounded.** When more than `max_tracked` users are tracked, users whose bucket would be full again are forgotten (they are indistinguishable from new ones); users who are still limited are kept.
+- **Memory is bounded.** At most `max_tracked` senders are remembered. Senders whose bucket is full again are forgotten (indistinguishable from new ones, so a limited sender is never let off early); that purge runs at most once per `purge_interval` seconds, not on every new sender. If the table is still full, a new sender gets `"drop"` (silent) until space frees up. `protected` keys, which the bot sets to the admin ids, are always admitted.
+- The bot also has a second, **global** bucket behind this one (see [[bot]]).
 - State is in memory: it resets when the bot restarts, which is fine for one process.
 - Not to be confused with python-telegram-bot's `AIORateLimiter`, which throttles *outgoing* messages. This module limits *incoming* ones.
 

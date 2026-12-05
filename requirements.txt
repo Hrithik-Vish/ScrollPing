@@ -1,6 +1,5 @@
 beautifulsoup4==4.15.0
 lxml==6.1.1
-pytest==9.1.1
 python-dotenv==1.2.2
 python-telegram-bot==22.8
 requests==2.34.2

@@ -35,10 +35,13 @@ jobs:
   scrape:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The four secrets live in this GitHub Environment, which only the main branch may use (Settings > Environments >
+    # production > Deployment branches: main only). A run started on any other ref cannot read them (SA-011).
+    environment: production
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: pip
@@ -58,3 +61,6 @@ jobs:
           ADMIN_TELEGRAM_USER_IDS: ${{ secrets.ADMIN_TELEGRAM_USER_IDS }}
           # database.py insists on all three variables at import; the scraper never uses this one
           SUPABASE_PUBLISHABLE_KEY: "unused-by-the-scraper"
+          # the dead-man's switch (SA-027): an https URL of an external monitor, pinged when a run finishes cleanly.
+          # Optional: leave the secret undefined and nothing is sent.
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}

@@ -123,9 +123,34 @@ def _site_line(row, now):
     return "healthy", "\u2705 Healthy"
 
 
-def build_digest(site_rows, queue_stats, now, rules=None):
-    """The daily digest text. site_rows: fetch_site_health_rows() rows; queue_stats: queue_stats() or None."""
+# How many novel rows one site may hold before the digest warns (SA-001). The never-seen follows are already bounded by
+# max_users x the per-user never-seen limit, so this is a tripwire for something unexpected, not the only guard.
+NOVEL_CEILING_PER_SITE = 5000
+NOVEL_WARN_FRACTION = 0.8
+
+
+def novel_ceiling_lines(novel_counts, rules=None):
+    """Digest lines for sites at or over NOVEL_WARN_FRACTION of NOVEL_CEILING_PER_SITE. Nothing when all are fine."""
+    lines = []
+    for item in sorted(novel_counts or [], key=lambda i: site_label(i.get("web_domain_name"), rules).casefold()):
+        count = item.get("count")
+        if not isinstance(count, int) or count < NOVEL_CEILING_PER_SITE * NOVEL_WARN_FRACTION:
+            continue
+        percent = round(100 * count / NOVEL_CEILING_PER_SITE)
+        label = esc(site_label(item.get("web_domain_name"), rules))
+        verdict = "over the limit" if count >= NOVEL_CEILING_PER_SITE else "close to the limit"
+        lines.append(f"\u26A0\uFE0F <b>{label}</b> tracks {count:,} of {NOVEL_CEILING_PER_SITE:,} novels ({percent}%), {verdict}")
+    return lines
+
+
+def build_digest(site_rows, queue_stats, now, rules=None, user_counts=None, novel_counts=None):
+    """The daily digest text. site_rows: fetch_site_health_rows() rows; queue_stats: queue_stats() or None;
+    user_counts: get_user_counts() or None (no users line then); novel_counts: novel_counts_by_site() or None (a warning
+    line only for a site close to NOVEL_CEILING_PER_SITE). A paused sending switch is shown at the top."""
     lines = [f"\U0001F4CA <b>ScrollPing daily digest</b> \u00B7 {esc(format_ist(now))} IST", ""]
+    if user_counts and user_counts.get("sending_paused"):
+        lines.append("\u23F8 <b>Sending is PAUSED</b>: alerts are queueing but not being sent (/admin resume to start again)")
+        lines.append("")
 
     rows = sorted(site_rows or [], key=lambda r: site_label(r.get("web_domain_name"), rules).casefold())
     classified = [(row, *_site_line(row, now)) for row in rows]
@@ -148,4 +173,12 @@ def build_digest(site_rows, queue_stats, now, rules=None):
         lines.append(f"Waiting now: {esc(queue_stats.get('pending_now', 0))} \u00B7 in flight: {esc(queue_stats.get('sending_now', 0))}")
     else:
         lines.append("\U0001F4EC Queue numbers are unavailable right now.")
+    if user_counts:
+        lines.append(
+            f"\U0001F465 Users: {esc(user_counts.get('total_users', 0))} "
+            f"({esc(user_counts.get('active_users', 0))} active, {esc(user_counts.get('paused_users', 0))} paused) \u00B7 "
+            f"limit {esc(user_counts.get('max_users', '?'))} \u00B7 registration {esc(user_counts.get('registration_mode', '?'))} \u00B7 "
+            f"banned ids {esc(user_counts.get('banned_ids', 0))}"
+        )
+    lines.extend(novel_ceiling_lines(novel_counts, rules))
     return "\n".join(lines)

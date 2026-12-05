@@ -4,7 +4,7 @@
 
 A Python scraper that watches manga / manhwa / manhua / novel aggregator sites for new chapter releases and sends Telegram alerts to the people following those titles, plus a Telegram bot (`@ScrollPingBot`) where people sign up and manage the novels they follow. It is built to run entirely within free-tier limits.
 
-> **Status:** 🚧 V1 burn-in build. The whole pipeline (scrape → compare → queue → deliver) works end to end for 5 of the 6 target sites, with real titles in the alerts, early-access (locked chapter) awareness for asurascans, a delivery queue that survives crashes, per-site health tracking with admin alerts and a daily digest, and a bot with a two-level `/list`, per-novel alert timing and `/settings`. 1,042 automated tests pass in CI. The scraper runs on a GitHub Actions schedule and the bot deploys to a Render free web service (see [`docs/deployment.md`](docs/deployment.md)). Still to do for V1: the live burn-in and a security review before opening it to other people.
+> **Status:** 🚧 V1 burn-in build. The whole pipeline (scrape → compare → queue → deliver) works end to end for 5 of the 6 target sites, with real titles in the alerts, early-access (locked chapter) awareness for asurascans, a delivery queue that survives crashes, per-site health tracking with admin alerts and a daily digest, and a bot with a two-level `/list`, per-novel alert timing and `/settings`. 1,623 automated tests pass in CI. The scraper runs on a GitHub Actions schedule and the bot deploys to a Render free web service (see [`docs/deployment.md`](docs/deployment.md)). Still to do for V1: the live burn-in and a security review before opening it to other people.
 
 ## Why I built this
 
@@ -19,10 +19,10 @@ ScrollPing is my first independent project outside of coursework: an attempt to 
 - Sends **one batched Telegram message per user**, grouped by site, split into numbered chunks (only the first one makes a sound) if it gets long; a refused message falls back to one message per novel, then to plain text
 - **Site health:** every run records whether each site was `ok`, `degraded` or `failed`; three failed runs in a row alert the admins, and a daily digest summarises the sites and the queue
 - **A Telegram bot for self-service:** sign up with `/start`, follow a novel by pasting any link, manage subscriptions through a two-level menu (site → novel → status, alert timing, remove), and choose your account type on early-access sites with `/settings`
-- Bot hardening: HTML-escaped output everywhere, private chats only, per-user rate limiting, a 50-novel cap per user, strict link and input validation, ownership checks on every change
+- Bot hardening: HTML-escaped output everywhere, private chats only, per-user rate limiting, follow limits per user enforced in the database (50 novels, at most 10 not yet seen on their site), strict link and input validation, ownership checks on every change
 - **Per-site error isolation:** a site that is down, blocked or broken is skipped; the rest of the run continues
 - Designed to stay within free-tier limits: batched database calls (one RPC for a whole run's novel updates), one message per user
-- 1,042 automated tests (pytest) run on every push through GitHub Actions
+- 1,623 automated tests (pytest) run on every push through GitHub Actions
 
 ## How it works
 
@@ -61,7 +61,7 @@ One run of `main.py` (details in [`docs/main.md`](docs/main.md)):
 | `/stop` | Pause notifications, or delete your account and data |
 | `/help`, `/cancel` | Help and supported sites; abandon a half-finished `/add` |
 
-A new novel starts as "waiting for first update": the next scraper run that sees it on the site's latest-updates page records the chapter and sends the first alert. Links are parsed, never fetched: the site and slug are read from the URL, so `…/comics/nano-machine-ab39de10/chapter/1` and `…/comics/nano-machine/chapter/1` both follow `nano-machine`.
+A new novel starts as "not seen on the site's updates yet": the next scraper run that sees it on the site's latest-updates page records the chapter and sends the first alert. Links are parsed, never fetched: the site and slug are read from the URL, so `…/comics/nano-machine-ab39de10/chapter/1` and `…/comics/nano-machine/chapter/1` both follow `nano-machine`.
 
 ### What a notification looks like
 
@@ -120,11 +120,11 @@ ScrollPing/
 ├── .github/workflows/         # tests.yml (CI), scraper.yml (scheduled scraper run)
 ├── scripts/
 │   └── preview_run.py         # read-only preview of what the next run would queue and send (never writes)
-├── tests/                     # 1,051 tests (9 manual smoke tests are skipped by default)
+├── tests/                     # 1,100 tests (9 manual smoke tests are skipped by default)
 │   ├── fixtures/              # trimmed real captures of all five sites + real_links.json
 │   └── test_*.py
 ├── docs/                      # Obsidian-style notes on each module, schema, deployment, tests, security brief
-│   └── migrations/            # the V1 burn-in SQL migration and its test script
+│   └── migrations/            # the V1 burn-in and follow-limit SQL migrations, their rollbacks and test scripts, and the grant test
 ├── .env.example               # every environment variable, documented
 ├── .python-version            # 3.12 (what CI and Render use)
 ├── .vscode/tasks.json         # run files/tests inside the dev container
@@ -136,7 +136,7 @@ ScrollPing/
 
 ## Data model
 
-Columns the code uses (the full SQL, row level security and the cron jobs are in [`docs/schema.md`](docs/schema.md); the V1 burn-in additions are in [`docs/migrations/001_v1_burnin.sql`](docs/migrations/001_v1_burnin.sql)):
+Columns the code uses (the full SQL, row level security and the cron jobs are in [`docs/schema.md`](docs/schema.md); the V1 burn-in additions are in [`docs/migrations/001_v1_burnin.sql`](docs/migrations/001_v1_burnin.sql); the follow limits and the permission lockdown are in [`003_subscription_rules.sql`](docs/migrations/003_subscription_rules.sql) and [`004_lock_down_grants.sql`](docs/migrations/004_lock_down_grants.sql)):
 
 | Table | Columns |
 |---|---|
@@ -160,7 +160,7 @@ python -m venv venv
 venv\Scripts\activate        # Windows
 source venv/bin/activate     # macOS/Linux
 
-pip install -r requirements.txt
+pip install -r requirements-dev.txt     # the runtime packages plus pytest (the scraper and Render use requirements.txt only)
 ```
 
 Copy `.env.example` to `.env` (git-ignored) and fill it in:
@@ -174,7 +174,7 @@ Copy `.env.example` to `.env` (git-ignored) and fill it in:
 | `ADMIN_TELEGRAM_USER_IDS` | admin alerts and the digest | comma-separated Telegram ids; empty switches both off |
 | `TELEGRAM_CHAT_ID`, `SMOKE_USER_ID`, `SMOKE_NOVEL_ID` | manual smoke tests only | your own chat id; a real user id and novel id |
 
-Create the tables in Supabase with the SQL in [`docs/schema.md`](docs/schema.md), then run [`docs/migrations/001_v1_burnin.sql`](docs/migrations/001_v1_burnin.sql) (it is safe to run twice; a database that ran an earlier version of it also needs [`docs/migrations/002_raise_attempt_cap.sql`](docs/migrations/002_raise_attempt_cap.sql), which raises the delivery attempt cap from 5 to 24). In the Supabase Auth settings, turn off public sign-ups: the bot creates users through the admin API, which ignores that switch.
+Create the tables in Supabase with the SQL in [`docs/schema.md`](docs/schema.md), then run [`docs/migrations/001_v1_burnin.sql`](docs/migrations/001_v1_burnin.sql) (it is safe to run twice; a database that ran an earlier version of it also needs [`docs/migrations/002_raise_attempt_cap.sql`](docs/migrations/002_raise_attempt_cap.sql), which raises the delivery attempt cap from 5 to 24). Then run [`docs/migrations/003_subscription_rules.sql`](docs/migrations/003_subscription_rules.sql) (the follow limits; apply it before deploying the code that calls `subscribe_to_novel`) and [`docs/migrations/004_lock_down_grants.sql`](docs/migrations/004_lock_down_grants.sql) (removes every `anon` and `authenticated` privilege), then [`docs/migrations/grant_test.sql`](docs/migrations/grant_test.sql): an empty result means pass. The rollout order is in [`docs/deployment.md`](docs/deployment.md). In the Supabase Auth settings, turn off public sign-ups: the bot creates users through the admin API, which ignores that switch.
 
 Run the scraper (one pass, meant for a schedule):
 
@@ -200,7 +200,7 @@ Step by step, with the caveats: [`docs/deployment.md`](docs/deployment.md).
 ## Testing
 
 ```bash
-python -m pytest            # 1042 passed, 9 skipped
+python -m pytest            # 1623 passed, 9 skipped
 ```
 
 - No real credentials are needed: `tests/conftest.py` sets dummy values and every external call (HTTP, Supabase, Telegram) is faked.
@@ -210,7 +210,7 @@ python -m pytest            # 1042 passed, 9 skipped
   RUN_SMOKE_TESTS=1 python -m pytest tests/test_smokeTest.py tests/test_live_database_smoke.py -v -s
   ```
   On Windows PowerShell, set `$env:RUN_SMOKE_TESTS = "1"` first.
-- The SQL functions have their own test script, [`docs/migrations/001_v1_burnin_tests.sql`](docs/migrations/001_v1_burnin_tests.sql), run by hand in the Supabase SQL editor (56 checks, including a two-tab test that two workers never claim the same row).
+- The SQL functions have their own test script, [`docs/migrations/001_v1_burnin_tests.sql`](docs/migrations/001_v1_burnin_tests.sql), run by hand in the Supabase SQL editor (56 checks, including a two-tab test that two workers never claim the same row). The follow limits and the permission lockdown have theirs in [`003_subscription_rules_tests.sql`](docs/migrations/003_subscription_rules_tests.sql) and [`004_lock_down_grants_tests.sql`](docs/migrations/004_lock_down_grants_tests.sql), plus the reusable [`grant_test.sql`](docs/migrations/grant_test.sql) to run after every migration.
 - Inside the Docker dev container, the VS Code tasks in `.vscode/tasks.json` run the file or the tests (Ctrl+Alt+1 and Ctrl+Alt+2 in my setup).
 
 More detail in [`docs/pytest.md`](docs/pytest.md).
@@ -236,9 +236,9 @@ More detail in [`docs/pytest.md`](docs/pytest.md).
 - If a site renames its lock markup, alerts keep working but lock state turns "unknown" and the site shows as `degraded` in the digest; if a site stops giving titles, alerts fall back to a title guessed from the slug.
 - Alerts can lag by up to about an hour (the scraper runs hourly). GitHub's own schedule is only a backup because it is best effort and is switched off after 60 days without repository activity; the primary trigger is cron-job.org, which depends on a GitHub token that expires (at most after a year).
 - The bot depends on a free Render service plus a timer that pings it every 5 minutes to stay awake, and shares Render's 750 free hours a month with any other free service in the workspace; free-tier rules can change.
-- A novel is only confirmed when it appears on its site's latest-updates page, so a real but quiet novel shows "waiting for first update" until its next release, and a typo'd slug waits there until the 97-day cleanup removes it.
+- A novel is only confirmed when it appears on its site's latest-updates page, so a real but quiet novel shows "not seen on the site's updates yet" until its next release. A wrong link stays in that state, counts toward the user's limit of novels not yet seen (10 by default), and is deleted when its last follower removes it.
 - The weekly cleanup deletes websites that have no novels, and a user's saved account type for that site goes with it; they are simply asked again the next time they follow a novel there.
-- The 50-novel cap (raised from 20 for the burn-in) is checked in code, not by a database trigger.
+- The follow limits (50 novels in total and at most 10 not yet seen on their site, with per-user overrides in the `user_caps` table) are enforced in the database, so they hold for every way a subscription can be created.
 - mgeko sub-chapters of 10 or more (`26-10`) compare as `26.1`.
 - A queued alert that cannot be delivered for 24 hours expires (it is marked dead, not retried forever).
 - The queue can only deliver what it was told about: a chapter that appears and disappears between two runs is never seen.

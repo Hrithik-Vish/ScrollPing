@@ -113,7 +113,10 @@ def test_one_crashing_site_does_not_stop_the_others(monkeypatch, capsys):
     assert [r["status"] for r in results] == ["ok", "failed", "ok"]
     captured = capsys.readouterr()
     assert "2: b: unexpected error" in captured.out
-    assert "boom from site 2" in captured.err  # the traceback is still printed to the log, never stored
+    # SA-010: the log says which class failed and where, never the message or a traceback (public logs).
+    # The full traceback needs SCROLLPING_DEBUG=1 (tests/test_safelog.py).
+    assert "site: RuntimeError at" in captured.out
+    assert "boom from site 2" not in captured.out and "boom from site 2" not in captured.err
 
 
 def test_a_crashed_site_result_carries_only_the_error_class_name(monkeypatch):

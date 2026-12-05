@@ -29,12 +29,18 @@ from urllib.parse import unquote, urlparse
 
 MAX_LINK_LEN = 300
 MAX_SLUG_LEN = 150
-SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")      # \Z, not $: "$" also matches before a final newline (SA-008)
 # Fallback tier: must start with a letter or digit, then letters, digits, - ' ! :
 # (the only extra characters seen on real hivetoons / vortexscans slugs). Deliberately NOT allowed:
 # underscore, whitespace, / \ ? # % & < > " and backtick.
-RELAXED_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9'!:\-]*$")
+RELAXED_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9'!:\-]*\Z")
 MAX_TITLE_LEN = 200
+
+
+def has_unsafe_chars(text):
+    """True when the text holds any whitespace or control/non-printable character (newline, tab, NUL, NBSP, U+2028...).
+    Percent-decoding can create these AFTER a whitespace check, so every decoded path and slug is checked here (SA-008)."""
+    return any(ch.isspace() or not ch.isprintable() for ch in text)
 
 
 def slug_tier(slug):
@@ -131,6 +137,9 @@ def parse_novel_link(text, rules):
 
     if slug is None:
         return {"ok": False, "reason": "not_a_novel_link"}
+
+    if has_unsafe_chars(slug):
+        return {"ok": False, "reason": "bad_slug"}        # e.g. .../lookism%0A decodes to "lookism\n" (SA-008)
 
     hash_regex = site_rules.get("slug_hash_strip_regex")
     if hash_regex:
