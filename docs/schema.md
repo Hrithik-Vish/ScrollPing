@@ -1,6 +1,6 @@
 # Database schema (Supabase / PostgreSQL)
 
-The Supabase project is the source of truth; this note is the SQL and the reasoning behind it, as applied in Nov 2026. Code that uses it: [[database]]. The V1 burn-in additions (queue, tiers, titles, health, SQL functions) are in their own section, and their exact SQL is in [`migrations/001_v1_burnin.sql`](migrations/001_v1_burnin.sql). The follow rules (limits, cleanup of never-seen novels) and the permission lockdown come after them, in [Subscription rules](#subscription-rules) and [Permissions](#permissions).
+The Supabase project is the source of truth; this note is the SQL and the reasoning behind it, as applied in Nov 2026. Code that uses it: [[database]]. The V1 burn-in additions (queue, tiers, titles, health, SQL functions) are in their own section, and their exact SQL is in [`migrations/001_v1_burnin.sql`](migrations/001_v1_burnin.sql). The follow rules (limits, cleanup of never-seen novels) and the permission lockdown come after them, in [Subscription rules](#subscription-rules) and [Permissions](#permissions), followed by [Registration controls](#registration-controls-migration-005).
 
 ## Tables
 ```sql
