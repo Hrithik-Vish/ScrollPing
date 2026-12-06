@@ -1,5 +1,7 @@
 # V1 burn-in runbook (Phase 9)
 
+**Where this stands (Dec 2026):** the live burn-in has been running on real accounts and real sites since 21 Nov 2026, and the hardened release that followed the security audit is being tested live. The runbook below is still the procedure for taking a release live and watching it.
+
 How to take the finished V1 code live safely, what to look at in the first runs, and what to measure over the month. Everything in the repository is built and tested (1,623 tests, the SQL functions, the migrations). What is left can only be verified against the real services, in this order:
 
 1. a read-only **preview** of what the first run would do (nothing is written or sent)
