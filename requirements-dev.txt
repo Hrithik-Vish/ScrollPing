@@ -1,4 +1,4 @@
 # Everything the tests need: the runtime packages plus pytest. Used by CI (tests.yml) and the dev Dockerfile.
 # The scraper job and Render install only requirements.txt, so pytest is never present where the secrets are (SA-006).
 -r requirements.txt
-pytest==9.1.1
+pytest==9.2.0
