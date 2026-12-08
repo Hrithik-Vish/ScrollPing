@@ -94,3 +94,18 @@ assets/      logo, site tiles, screenshots, fonts, icons
 ## Contact
 
 Questions, data requests, takedowns and abuse reports: **contact@YOUR-DOMAIN**
+
+## License and use
+
+**Copyright © 2026 Hrithik Vishwakarma. All rights reserved.**
+
+ScrollPing is **not open source**. The source code, documentation, design and the ScrollPing name belong to the owner. They are visible here so the project can be read and evaluated, and nothing in this repository grants a license to use them.
+
+Without the owner's prior written permission, you may not:
+
+- copy, modify or redistribute the code, documentation or design, in whole or in part;
+- run it as your own service, or host your own copy of it;
+- present it, or anything derived from it, as your own work;
+- use the ScrollPing name or branding.
+
+Reading and evaluating the project is welcome. To ask for permission, contact the owner through the GitHub profile.
