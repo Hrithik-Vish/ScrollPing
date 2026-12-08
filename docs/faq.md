@@ -4,7 +4,7 @@
 Yes. Chapter alerts on Telegram are free to use, and that is the heart of ScrollPing.
 
 ## Which sites does it support?
-Asura Scans, Hive Toons, KunManga, Vortex Scans and mgeko. More are planned. To suggest a site, write to **contact@YOUR-DOMAIN**.
+Asura Scans, Hive Toons, KunManga, Vortex Scans and mgeko. More are planned. To suggest a site, write to **contact.scrollping@gmail.com**.
 
 ## How fast are the alerts?
 Supported sites are checked about hourly, and you are messaged when a new chapter appears.

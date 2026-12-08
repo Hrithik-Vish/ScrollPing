@@ -93,7 +93,7 @@ assets/      logo, site tiles, screenshots, fonts, icons
 
 ## Contact
 
-Questions, data requests, takedowns and abuse reports: **contact@YOUR-DOMAIN**
+Questions, data requests, takedowns and abuse reports: **contact.scrollping@gmail.com**
 
 ## License and use
 
