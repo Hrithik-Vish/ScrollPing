@@ -1,7 +1,5 @@
 <p align="center"><img src="docs/images/banner.png" alt="ScrollPing" width="620"></p>
 
-<h3 align="center">Never refresh for a new chapter again.</h3>
-
 <p align="center">
 ScrollPing is a free Telegram bot that messages you when a manga, manhwa or novel you follow gets a new chapter,<br>with a link straight to the original site.
 </p>
