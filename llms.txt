@@ -1,0 +1,29 @@
+# ScrollPing
+
+> ScrollPing is a free Telegram bot (@scrollpingbot) that messages you when a manga, manhwa or novel you follow gets a new chapter. Each alert links to the original site and its latest chapter. ScrollPing does not host or show chapters.
+
+## How it works
+- Open https://t.me/scrollpingbot and tap Start.
+- Send /add and paste a link to a series or chapter on a supported site.
+- When a new chapter appears you get a Telegram message with a direct link.
+
+## Supported sites
+Asura Scans, Hive Toons, KunManga, Vortex Scans, mgeko. Sites are checked about hourly.
+
+## Commands
+- /add: follow a novel
+- /list: your novels
+- /settings: early-access account type
+- /remove: stop following a novel
+- /status: change a reading status (reading, completed, on hiatus)
+- /stop: pause or delete your account
+- /help: help and supported sites
+
+## Early access
+Some sites release chapters to members first. On asurascans you can set whether you hear early (members) or when the chapter is free, per site or per series. On hivetoons and vortexscans, locked chapters are marked with a lock in the alert.
+
+## Pricing
+Chapter alerts on Telegram are free to use.
+
+## Contact
+contact@YOUR-DOMAIN
