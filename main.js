@@ -24,4 +24,5 @@ var g=dlg('go',['no']);
 if(g){var u='';document.querySelectorAll('.site').forEach(function(b){b.addEventListener('click',function(){u=b.dataset.url;$('goname').textContent=b.dataset.name;$('goimg').src=b.dataset.img;g.showModal()})});
 $('yes').addEventListener('click',function(){window.open(u,'_blank','noopener');g.close()})}
 var q=dlg('qr',['qrDone','qrGo']),qo=$('qrOpen');if(q&&qo)qo.addEventListener('click',function(){q.showModal()});
+document.querySelectorAll('.menu a').forEach(function(a){a.addEventListener('click',function(e){var h=a.getAttribute('href')||'',i=h.indexOf('#');if(i<0)return;var el=$(h.slice(i+1));if(el){e.preventDefault();el.scrollIntoView({behavior:rm?'auto':'smooth'})}})});
 })();
