@@ -11,19 +11,35 @@
 Asura Scans, Hive Toons, KunManga, Vortex Scans, mgeko. Sites are checked about hourly.
 
 ## Commands
+- /start: create your account
 - /add: follow a novel
 - /list: your novels
 - /settings: early-access account type
 - /remove: stop following a novel
 - /status: change a reading status (reading, completed, on hiatus)
 - /stop: pause or delete your account
+- /feedback: send a bug report, an idea or a website request (3 a day)
 - /help: help and supported sites
+- /cancel: cancel what you were doing
 
 ## Early access
 Some sites release chapters to members first. On asurascans you can set whether you hear early (members) or when the chapter is free, per site or per series. On hivetoons and vortexscans, locked chapters are marked with a lock in the alert.
 
 ## Pricing
 Chapter alerts on Telegram are free to use.
+
+## Feedback and requests
+Send /feedback in the bot and choose Bug, Idea, Request a website or Other. Feedback is kept without your Telegram ID.
+
+## Website
+https://scrollping.pages.dev
+
+## Official accounts
+- Telegram channel: https://t.me/ScrollPing
+- X: https://x.com/ScrollPingbot
+- Reddit: https://www.reddit.com/user/ScrollPing
+- Subreddit: https://www.reddit.com/r/ScrollPing
+These are ScrollPing's only official accounts. ScrollPing has no other social accounts, so any other account using the ScrollPing name is not ours.
 
 ## Contact
 contact.scrollping@gmail.com

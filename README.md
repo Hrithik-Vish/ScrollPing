@@ -4,7 +4,7 @@
 ScrollPing is a free Telegram bot that messages you when a manga, manhwa or novel you follow gets a new chapter,<br>with a link straight to the original site.
 </p>
 
-<p align="center"><a href="https://t.me/scrollpingbot"><b>Start on Telegram</b></a> &nbsp;·&nbsp; <a href="https://YOUR-DOMAIN">Website</a> &nbsp;·&nbsp; <a href="privacy.html">Privacy</a> &nbsp;·&nbsp; <a href="terms.html">Terms</a></p>
+<p align="center"><a href="https://t.me/scrollpingbot"><b>Start on Telegram</b></a> &nbsp;·&nbsp; <a href="https://scrollping.pages.dev">Website</a> &nbsp;·&nbsp; <a href="https://scrollping.pages.dev/privacy.html">Privacy</a> &nbsp;·&nbsp; <a href="https://scrollping.pages.dev/terms.html">Terms</a></p>
 
 ---
 
@@ -25,6 +25,7 @@ ScrollPing is a free Telegram bot that messages you when a manga, manhwa or nove
 - **Your timing, per site and per series.** Early alerts for members, or a message when the chapter is free.
 - **Your reading status.** Reading, completed, on hiatus. Only the series you are reading send alerts.
 - **Pause or delete anytime.** One command, and your data goes with it.
+- **Tell us what to add.** Report a bug, share an idea or request a website from inside the bot with `/feedback`.
 - **Any device.** Wherever Telegram runs, your alerts follow.
 
 ## Supported sites
@@ -45,19 +46,28 @@ Some sites release chapters to paying members first. ScrollPing never unlocks or
 
 ## Commands
 
-<img align="right" src="docs/images/commands.jpg" width="260">
+<img align="right" src="docs/images/commands.jpg" width="260" alt="ScrollPing's command menu in Telegram">
 
 | Command | What it does |
 |---|---|
+| `/start` | Create your account and see a short welcome |
 | `/add` | Follow a novel by pasting its link |
 | `/list` | Your novels |
 | `/settings` | Early-access account type |
 | `/remove` | Stop following a novel |
 | `/status` | Change a reading status |
 | `/stop` | Pause, or delete your account |
+| `/feedback` | Send a bug report, an idea or a website request |
 | `/help` | Help and supported sites |
+| `/cancel` | Cancel what you were doing |
 
 <br clear="right">
+
+## Feedback
+
+Send `/feedback` in the bot to report a bug, share an idea, request a website or write anything else. You can send up to 3 a day. Your message is kept without your Telegram ID.
+
+<p align="center"><img src="docs/images/feedback.jpg" width="420" alt="The /feedback menu in Telegram with Bug, Idea, Request a website, Other and Cancel buttons"></p>
 
 ## Reliability
 
@@ -72,7 +82,7 @@ Guides for every command and feature are in [`docs/`](docs/README.md).
 
 ## Your data
 
-ScrollPing stores your Telegram ID, the series you follow and your settings. It does not store your name, messages or phone number, and `/stop` deletes everything. Read the full [Privacy Policy](privacy.html) and [Terms](terms.html).
+ScrollPing stores your Telegram ID, the series you follow and your settings. It does not store your name or phone number, and apart from feedback you choose to send it does not keep your messages. Feedback is kept without your Telegram ID. `/stop` deletes your account and everything stored with it. Read the full [Privacy Policy](https://scrollping.pages.dev/privacy.html) and [Terms](https://scrollping.pages.dev/terms.html).
 
 ## Status and roadmap
 
@@ -90,6 +100,12 @@ privacy.html terms.html   legal pages
 llms.txt     a plain-text summary for AI assistants
 assets/      logo, site tiles, screenshots, fonts, icons
 ```
+
+## Community
+
+Follow along or say hello: [Telegram channel](https://t.me/ScrollPing) · [X](https://x.com/ScrollPingbot) · [Reddit](https://www.reddit.com/user/ScrollPing) · [r/ScrollPing](https://www.reddit.com/r/ScrollPing)
+
+These are ScrollPing's only official accounts. ScrollPing has no other social accounts, so any other account using the ScrollPing name is not ours.
 
 ## Contact
 
